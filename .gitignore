@@ -1,0 +1,43 @@
+# Môi trường & bí mật
+.env
+.env.local
+.env.*.local
+infra/certs/*
+!infra/certs/.gitkeep
+esp32_firmware/secrets.h
+
+# Dữ liệu lưu trữ & model nặng (chép tay hoặc mount volume)
+local_storage/*
+!local_storage/.gitkeep
+backend/weights/*.pt
+backend/weights/*.pth
+backend/weights/*.onnx
+backend/weights/*.bin
+
+# Python & Pytest
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+
+# Frontend (Vite / React / Node)
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+npm-debug.log*
+
+# Benchmark & log tạm
+*.csv
+*.log
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

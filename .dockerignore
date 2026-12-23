@@ -1,12 +1,26 @@
 .git
+.gitignore
+*.md
 .env
-local_storage
-infra/certs
-backend/weights
-frontend/node_modules
-frontend/dist
-esp32_firmware
-__pycache__
-*.pyc
-.pytest_cache
-*.csv
+.env.*
+
+# Không đóng gói dữ liệu động, chứng chỉ, weights vào image (mount qua volume)
+local_storage/
+infra/certs/
+weights/
+*.pt
+*.pth
+*.onnx
+
+# Không đóng gói các phần ngoài Backend
+frontend/
+esp32_firmware/
+db/
+
+# Rác Python & Test
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+tests/

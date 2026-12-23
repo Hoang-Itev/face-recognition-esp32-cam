@@ -1,0 +1,33 @@
+# Web & Realtime
+fastapi>=0.115.0,<1.0.0
+uvicorn[standard]>=0.30.0,<1.0.0
+python-multipart>=0.0.9
+websockets>=12.0
+
+# Database & pgvector
+asyncpg>=0.29.0,<1.0.0
+pgvector>=0.3.2,<1.0.0
+
+# Config, Validation & Timezone (tzdata cần cho Windows khi dùng Asia/Ho_Chi_Minh)
+pydantic>=2.7.0,<3.0.0
+pydantic-settings>=2.3.0,<3.0.0
+python-dotenv>=1.0.1
+tzdata>=2024.1
+
+# Auth & HTTP
+bcrypt>=4.1.2
+PyJWT>=2.8.0
+httpx>=0.27.0
+
+# AI & Image Processing (headless cho container nhẹ, đủ FaceDetectorYN/solvePnP)
+numpy>=2.1.0,<3.0.0
+opencv-python-headless>=4.10.0,<5.0.0
+onnxruntime>=1.18.0,<2.0.0
+
+# IoT / MQTT & AWS SDK (dùng cho GĐ 3 & GĐ 6)
+paho-mqtt>=2.1.0,<3.0.0
+boto3>=1.34.0
+
+# Testing
+pytest>=8.2.0
+pytest-asyncio>=0.23.0

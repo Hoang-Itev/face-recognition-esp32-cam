@@ -1,0 +1,344 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --paper-50: #FFFDF9;
+  --paper-100: #FAF6EE;
+  --paper-200: #F4F1EA;
+  --paper-300: #EDE8DD;
+  --paper-400: #DFD9CE;
+  --paper-500: #C9C1B2;
+
+  --graphite: #1A1916;
+  --graphite-2: #6B665C;
+  --graphite-3: #9A9488;
+
+  --accent: #D94E28;
+  --accent-hi: #B93E1C;
+  --accent-lo: #9A2F12;
+  --accent-glow: rgba(217, 78, 40, 0.35);
+
+  --success: #16794C;
+  --warn: #B86B00;
+  --danger: #C2272D;
+  --info: #1D5B79;
+  --manual: #6B5B9A;
+
+  --dur-fast: 120ms;
+  --dur-std: 200ms;
+  --dur-emphasis: 300ms;
+  --dur-slow: 400ms;
+
+  --ease-std: cubic-bezier(0.2, 0, 0, 1);
+  --ease-enter: cubic-bezier(0, 0, 0.2, 1);
+  --ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+@layer base {
+  html,
+  body {
+    min-width: 1120px;
+    background-color: var(--paper-200);
+    color: var(--graphite);
+    font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+    font-size: 14px;
+    line-height: 20px;
+  }
+
+  /* Nền giấy kỹ thuật kẻ ô quang học 16px (opacity 2%) */
+  .optical-grid-bg {
+    background-color: var(--paper-200);
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16'%3E%3Cpath d='M16 0H0v16' fill='none' stroke='%231A1916' stroke-opacity='0.025' stroke-width='1'/%3E%3C/svg%3E");
+    background-size: 16px 16px;
+  }
+
+  /* Focus Pull 100ms (scale 0.95 -> 1) */
+  *:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    animation: focus-pull 100ms ease-out;
+  }
+}
+
+@layer utilities {
+  .type-display-xl {
+    font-size: 48px;
+    line-height: 52px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+  }
+  .type-display {
+    font-size: 36px;
+    line-height: 42px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+  .type-h1 {
+    font-size: 24px;
+    line-height: 30px;
+    font-weight: 700;
+  }
+  .type-h2 {
+    font-size: 18px;
+    line-height: 24px;
+    font-weight: 600;
+  }
+  .type-h3 {
+    font-size: 15px;
+    line-height: 20px;
+    font-weight: 600;
+  }
+  .type-caption {
+    font-size: 11px;
+    line-height: 14px;
+    font-weight: 500;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+  .font-mono-num {
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+    font-variant-numeric: tabular-nums slashed-zero;
+  }
+}
+
+/* Surfaces & Components */
+.optical-card {
+  background-color: var(--paper-50);
+  border: 1px solid var(--paper-400);
+  border-radius: 6px;
+  transition: transform var(--dur-fast) var(--ease-std),
+    box-shadow var(--dur-std) var(--ease-std),
+    border-color var(--dur-fast) var(--ease-std);
+}
+
+.optical-card-hover:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 1px 3px rgba(26, 25, 22, 0.05);
+  border-color: var(--paper-500);
+}
+
+.btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background-color: var(--accent);
+  color: var(--paper-50);
+  font-weight: 600;
+  border-radius: 4px;
+  transition: background-color var(--dur-fast) var(--ease-std),
+    transform var(--dur-fast) var(--ease-std);
+}
+.btn-primary:hover:not(:disabled) {
+  background-color: var(--accent-hi);
+}
+.btn-primary:active:not(:disabled) {
+  background-color: var(--accent-lo);
+  transform: translateY(0.5px);
+}
+.btn-primary:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.btn-secondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background-color: var(--paper-50);
+  color: var(--graphite);
+  border: 1px solid var(--paper-400);
+  font-weight: 500;
+  border-radius: 4px;
+  transition: background-color var(--dur-fast) var(--ease-std),
+    border-color var(--dur-fast) var(--ease-std);
+}
+.btn-secondary:hover:not(:disabled) {
+  background-color: var(--paper-100);
+  border-color: var(--paper-500);
+}
+.btn-secondary:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.optical-input {
+  background-color: var(--paper-50);
+  border: 1px solid var(--paper-400);
+  border-radius: 4px;
+  color: var(--graphite);
+  font-size: 14px;
+  padding: 6px 10px;
+  transition: border-color var(--dur-fast) var(--ease-std),
+    background-color var(--dur-fast) var(--ease-std);
+}
+.optical-input:hover:not(:disabled) {
+  border-color: var(--paper-500);
+}
+.optical-input:focus {
+  border-color: var(--accent);
+}
+.optical-input:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  background-color: var(--paper-300);
+}
+
+/* Thanh trượt Flash cơ học */
+input[type="range"].optical-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--paper-300);
+  outline: none;
+}
+input[type="range"].optical-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--accent);
+  border: 2px solid var(--paper-50);
+  box-shadow: 0 1px 4px rgba(26, 25, 22, 0.25);
+  cursor: pointer;
+  transition: transform var(--dur-fast) var(--ease-spring);
+}
+input[type="range"].optical-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.12);
+}
+
+/* Keyframes Optical Bench */
+@keyframes focus-pull {
+  0% {
+    transform: scale(0.985);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes aperture-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.animate-aperture {
+  animation: aperture-spin 1s linear infinite;
+}
+
+@keyframes lens-flare {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 var(--accent-glow), 0 0 8px 1px var(--accent-glow);
+  }
+  50% {
+    box-shadow: 0 0 0 6px rgba(217, 78, 40, 0), 0 0 14px 3px rgba(217, 78, 40, 0.22);
+  }
+}
+.animate-lens-flare {
+  animation: lens-flare 1.5s var(--ease-std) infinite;
+}
+
+@keyframes reticle-expand {
+  0% {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+.animate-reticle-in {
+  animation: reticle-expand 200ms var(--ease-std) both;
+}
+
+@keyframes feed-slide-in {
+  0% {
+    opacity: 0;
+    transform: translateY(-16px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.animate-feed-in {
+  animation: feed-slide-in 300ms var(--ease-enter) both;
+}
+
+@keyframes toast-slide-in {
+  0% {
+    opacity: 0;
+    transform: translateX(24px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+.animate-toast-in {
+  animation: toast-slide-in 250ms var(--ease-enter) both;
+}
+
+@keyframes shutter-flash {
+  0% {
+    opacity: 0.92;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+.animate-shutter {
+  animation: shutter-flash 120ms ease-out forwards;
+}
+
+@keyframes shimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+.optical-skeleton {
+  background: linear-gradient(
+    90deg,
+    var(--paper-300) 25%,
+    var(--paper-100) 50%,
+    var(--paper-300) 75%
+  );
+  background-size: 200% 100%;
+  animation: shimmer 1.2s linear infinite;
+  border-radius: 4px;
+}
+
+/* Cuộn ngang Telemetry Rail gọn đẹp */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* Scrollbar mảnh toàn app */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--paper-400);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--paper-500);
+}

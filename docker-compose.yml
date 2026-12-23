@@ -1,0 +1,46 @@
+services:
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: attendance_api
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - TZ=Asia/Ho_Chi_Minh
+    volumes:
+      - ./backend/weights:/app/weights:ro
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  worker_spoof:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: attendance_worker_spoof
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - TZ=Asia/Ho_Chi_Minh
+    volumes:
+      - ./backend/weights:/app/weights:ro
+    command: ["python", "-m", "app.workers", "spoof"]
+
+  worker_scheduler:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: attendance_worker_scheduler
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - TZ=Asia/Ho_Chi_Minh
+    command: ["python", "-m", "app.workers", "scheduler"]

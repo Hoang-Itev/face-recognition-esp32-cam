@@ -1,0 +1,672 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <PubSubClient.h>
+#include <WebSocketsClient.h>
+#include <ArduinoJson.h>
+#include "esp_camera.h"
+#include "esp_timer.h"
+
+#include "config.h"
+#include "secrets.h"
+
+#ifdef USE_CLOUD_TLS
+  #include <WiFiClientSecure.h>
+  WiFiClientSecure mqttNetClient;
+#else
+  WiFiClient mqttNetClient;
+#endif
+
+#if ENABLE_SERIAL_DEBUG
+  #define LOGF(...) Serial.printf(__VA_ARGS__)
+  #define LOGLN(x)  Serial.println(x)
+#else
+  #define LOGF(...) do {} while (0)
+  #define LOGLN(x)  do {} while (0)
+#endif
+
+// ---------------------------------------------------------------------------
+// Trạng thái thiết bị & Topic MQTT
+// ---------------------------------------------------------------------------
+enum class DeviceMode {
+  IDLE,
+  LIVE_PREVIEW,
+  ENROLL,
+  ATTENDANCE
+};
+
+static DeviceMode g_mode = DeviceMode::IDLE;
+static uint8_t g_flashLevel = 0;
+
+static String g_topicTelemetry;
+static String g_topicStatus;
+static String g_topicCommand;
+static String g_topicAck;
+static String g_topicFeedback;
+
+static PubSubClient g_mqtt(mqttNetClient);
+static WebSocketsClient g_ws;
+static bool g_wsEnabled = false;
+static bool g_wsConnected = false;
+
+// Cờ tác vụ chạy ngoài callback MQTT (tránh block/deadlock PubSubClient)
+static bool g_pendingSnapshot = false;
+static String g_snapshotCmdId;
+static bool g_pendingReboot = false;
+static unsigned long g_rebootAtMs = 0;
+
+// Nháy LED feedback không chặn loop
+static uint8_t g_blinkRemaining = 0;
+static uint16_t g_blinkIntervalMs = 120;
+static unsigned long g_lastBlinkMs = 0;
+static bool g_ledOn = false;
+
+// Buffer WebSocket tái sử dụng trong PSRAM
+static uint8_t* g_wsSendBuf = nullptr;
+static size_t g_wsSendBufCap = 0;
+
+// ---------------------------------------------------------------------------
+// Ring buffer 32 ô đo T_RTT_ESP, capture_fps & drop_rate
+// ---------------------------------------------------------------------------
+struct FrameMetricSlot {
+  uint32_t frame_seq = 0;
+  int64_t t_capture_us = 0;
+  int64_t t_send_us = 0;
+  bool valid = false;
+  bool acked = false;
+};
+
+static FrameMetricSlot g_ring[RING_BUF_SIZE];
+static uint32_t g_frameSeq = 0;
+
+static float g_rttSamples[RING_BUF_SIZE];
+static uint8_t g_rttCount = 0;
+static uint8_t g_rttIdx = 0;
+
+static uint32_t g_winSentFrames = 0;
+static uint32_t g_winDroppedFrames = 0;
+static int64_t g_winStartUs = 0;
+
+static unsigned long g_lastFrameMs = 0;
+static unsigned long g_lastTelemetryMs = 0;
+static unsigned long g_lastMqttRetryMs = 0;
+static unsigned long g_lastWifiRetryMs = 0;
+
+// ---------------------------------------------------------------------------
+// Tiện ích chung
+// ---------------------------------------------------------------------------
+static const char* modeToString(DeviceMode m) {
+  switch (m) {
+    case DeviceMode::LIVE_PREVIEW: return "LIVE_PREVIEW";
+    case DeviceMode::ENROLL:       return "ENROLL";
+    case DeviceMode::ATTENDANCE:   return "ATTENDANCE";
+    case DeviceMode::IDLE:
+    default:                       return "IDLE";
+  }
+}
+
+static bool parseMode(const char* s, DeviceMode& out) {
+  if (!s) return false;
+  if (strcmp(s, "IDLE") == 0)         { out = DeviceMode::IDLE; return true; }
+  if (strcmp(s, "LIVE_PREVIEW") == 0) { out = DeviceMode::LIVE_PREVIEW; return true; }
+  if (strcmp(s, "ENROLL") == 0)       { out = DeviceMode::ENROLL; return true; }
+  if (strcmp(s, "ATTENDANCE") == 0)   { out = DeviceMode::ATTENDANCE; return true; }
+  return false;
+}
+
+static inline void writeU32LE(uint8_t* dst, uint32_t val) {
+  dst[0] = (uint8_t)(val & 0xFF);
+  dst[1] = (uint8_t)((val >> 8) & 0xFF);
+  dst[2] = (uint8_t)((val >> 16) & 0xFF);
+  dst[3] = (uint8_t)((val >> 24) & 0xFF);
+}
+
+static void initFlashAndStatusLed() {
+  pinMode(STATUS_LED_PIN, OUTPUT);
+  digitalWrite(STATUS_LED_PIN, HIGH);  // active LOW -> tắt
+
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcAttach(FLASH_LED_PIN, FLASH_PWM_FREQ, FLASH_PWM_RES);
+  ledcWrite(FLASH_LED_PIN, 0);
+#else
+  ledcSetup(FLASH_PWM_CHANNEL, FLASH_PWM_FREQ, FLASH_PWM_RES);
+  ledcAttachPin(FLASH_LED_PIN, FLASH_PWM_CHANNEL);
+  ledcWrite(FLASH_PWM_CHANNEL, 0);
+#endif
+}
+
+static void setFlashLevel(uint8_t level) {
+  g_flashLevel = level;
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcWrite(FLASH_LED_PIN, g_flashLevel);
+#else
+  ledcWrite(FLASH_PWM_CHANNEL, g_flashLevel);
+#endif
+}
+
+static void triggerStatusBlink(uint8_t pulses, uint16_t intervalMs) {
+  g_blinkRemaining = pulses * 2;
+  g_blinkIntervalMs = intervalMs;
+  g_lastBlinkMs = 0;
+}
+
+static void updateStatusBlink() {
+  if (g_blinkRemaining == 0) return;
+  unsigned long now = millis();
+  if (now - g_lastBlinkMs < g_blinkIntervalMs) return;
+  g_lastBlinkMs = now;
+  g_ledOn = !g_ledOn;
+  digitalWrite(STATUS_LED_PIN, g_ledOn ? LOW : HIGH);
+  g_blinkRemaining--;
+  if (g_blinkRemaining == 0) {
+    g_ledOn = false;
+    digitalWrite(STATUS_LED_PIN, HIGH);
+  }
+}
+
+static void resetMetricsWindow() {
+  g_winSentFrames = 0;
+  g_winDroppedFrames = 0;
+  g_winStartUs = esp_timer_get_time();
+  g_rttCount = 0;
+  g_rttIdx = 0;
+}
+
+static float computeRttP50Ms() {
+  if (g_rttCount == 0) return 0.0f;
+  float tmp[RING_BUF_SIZE];
+  uint8_t n = g_rttCount;
+  for (uint8_t i = 0; i < n; i++) tmp[i] = g_rttSamples[i];
+  // Insertion sort (không cấp phát heap)
+  for (uint8_t i = 1; i < n; i++) {
+    float key = tmp[i];
+    int j = i - 1;
+    while (j >= 0 && tmp[j] > key) {
+      tmp[j + 1] = tmp[j];
+      j--;
+    }
+    tmp[j + 1] = key;
+  }
+  return tmp[n / 2];
+}
+
+// ---------------------------------------------------------------------------
+// Khởi tạo Camera OV2640 (VGA 640x480 + PSRAM)
+// ---------------------------------------------------------------------------
+static bool initCamera() {
+  camera_config_t config;
+  config.ledc_channel = LEDC_CHANNEL_0;
+  config.ledc_timer = LEDC_TIMER_0;
+  config.pin_d0 = Y2_GPIO_NUM;
+  config.pin_d1 = Y3_GPIO_NUM;
+  config.pin_d2 = Y4_GPIO_NUM;
+  config.pin_d3 = Y5_GPIO_NUM;
+  config.pin_d4 = Y6_GPIO_NUM;
+  config.pin_d5 = Y7_GPIO_NUM;
+  config.pin_d6 = Y8_GPIO_NUM;
+  config.pin_d7 = Y9_GPIO_NUM;
+  config.pin_xclk = XCLK_GPIO_NUM;
+  config.pin_pclk = PCLK_GPIO_NUM;
+  config.pin_vsync = VSYNC_GPIO_NUM;
+  config.pin_href = HREF_GPIO_NUM;
+  config.pin_sccb_sda = SIOD_GPIO_NUM;
+  config.pin_sccb_scl = SIOC_GPIO_NUM;
+  config.pin_pwdn = PWDN_GPIO_NUM;
+  config.pin_reset = RESET_GPIO_NUM;
+  config.xclk_freq_hz = 20000000;
+  config.pixel_format = PIXFORMAT_JPEG;
+  config.frame_size = CAMERA_FRAME_SIZE;
+  config.jpeg_quality = CAMERA_JPEG_QUALITY;
+  config.fb_location = CAMERA_FB_IN_PSRAM;
+  config.grab_mode = CAMERA_GRAB_LATEST;
+
+  if (psramFound()) {
+    config.fb_count = 2;
+  } else {
+    config.fb_count = 1;
+    config.fb_location = CAMERA_FB_IN_DRAM;
+    config.jpeg_quality = 16;
+    LOGLN("[WARN] Khong phat hien PSRAM, ha xuong 1 framebuffer DRAM");
+  }
+
+  esp_err_t err = esp_camera_init(&config);
+  if (err != ESP_OK) {
+    LOGF("[ERR] esp_camera_init that bai: 0x%x\n", err);
+    return false;
+  }
+
+  sensor_t* s = esp_camera_sensor_get();
+  if (s) {
+    s->set_framesize(s, CAMERA_FRAME_SIZE);
+    s->set_quality(s, CAMERA_JPEG_QUALITY);
+    s->set_whitebal(s, 1);
+    s->set_awb_gain(s, 1);
+    s->set_exposure_ctrl(s, 1);
+    s->set_gain_ctrl(s, 1);
+  }
+  return true;
+}
+
+static bool ensureWsBuffer(size_t needed) {
+  if (needed > WS_SEND_BUF_MAX_BYTES) return false;
+  if (g_wsSendBuf != nullptr && g_wsSendBufCap >= needed) return true;
+
+  size_t newCap = (needed < WS_SEND_BUF_INIT_BYTES) ? WS_SEND_BUF_INIT_BYTES : needed;
+  uint8_t* ptr = nullptr;
+  if (psramFound()) {
+    ptr = (uint8_t*)(g_wsSendBuf ? ps_realloc(g_wsSendBuf, newCap) : ps_malloc(newCap));
+  } else {
+    ptr = (uint8_t*)realloc(g_wsSendBuf, newCap);
+  }
+  if (!ptr) return false;
+  g_wsSendBuf = ptr;
+  g_wsSendBufCap = newCap;
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket Streaming (/ws/camera/{device_id}?token=...)
+// ---------------------------------------------------------------------------
+static void onWsEvent(WStype_t type, uint8_t* payload, size_t length) {
+  switch (type) {
+    case WStype_CONNECTED:
+      g_wsConnected = true;
+      LOGLN("[WS] Da ket noi camera stream");
+      break;
+
+    case WStype_DISCONNECTED:
+      g_wsConnected = false;
+      LOGLN("[WS] Ngat ket noi camera stream");
+      break;
+
+    case WStype_TEXT: {
+      JsonDocument doc;
+      if (deserializeJson(doc, payload, length) != DeserializationError::Ok) {
+        return;
+      }
+      if (!doc["frame_seq"].isNull()) {
+        uint32_t ackSeq = doc["frame_seq"].as<uint32_t>();
+        FrameMetricSlot& slot = g_ring[ackSeq % RING_BUF_SIZE];
+        if (slot.valid && slot.frame_seq == ackSeq && !slot.acked) {
+          slot.acked = true;
+          int64_t nowUs = esp_timer_get_time();
+          float rttMs = (float)(nowUs - slot.t_send_us) / 1000.0f;
+          if (rttMs >= 0.0f && rttMs < 60000.0f) {
+            g_rttSamples[g_rttIdx] = rttMs;
+            g_rttIdx = (g_rttIdx + 1) % RING_BUF_SIZE;
+            if (g_rttCount < RING_BUF_SIZE) g_rttCount++;
+          }
+        }
+      }
+      break;
+    }
+
+    default:
+      break;
+  }
+}
+
+static void startWebSocket() {
+  if (g_wsEnabled) return;
+  String wsPath = "/ws/camera/";
+  wsPath += DEVICE_ID;
+  wsPath += "?token=";
+  wsPath += DEVICE_TOKEN;
+
+#ifdef USE_CLOUD_TLS
+  g_ws.beginSslWithCA(SERVER_HOST, SERVER_PORT, wsPath.c_str(), AWS_ROOT_CA);
+#else
+  g_ws.begin(SERVER_HOST, SERVER_PORT, wsPath.c_str());
+#endif
+  g_ws.onEvent(onWsEvent);
+  g_ws.setReconnectInterval(3000);
+  g_ws.enableHeartbeat(15000, 3000, 2);
+  g_wsEnabled = true;
+  g_wsConnected = false;
+  LOGF("[WS] Bat dau mo ket noi %s:%d\n", SERVER_HOST, SERVER_PORT);
+}
+
+static void stopWebSocket() {
+  if (!g_wsEnabled) return;
+  g_ws.disconnect();
+  g_wsEnabled = false;
+  g_wsConnected = false;
+  // Xóa trạng thái ô chưa ack để không tính nhầm drop khi quay lại IDLE
+  for (uint8_t i = 0; i < RING_BUF_SIZE; i++) {
+    g_ring[i].valid = false;
+    g_ring[i].acked = false;
+  }
+  LOGLN("[WS] Da dong ket noi (IDLE)");
+}
+
+static void applyDeviceMode(DeviceMode newMode) {
+  g_mode = newMode;
+  if (g_mode == DeviceMode::IDLE) {
+    stopWebSocket();
+  } else {
+    startWebSocket();
+  }
+  LOGF("[MODE] Chuyen sang %s\n", modeToString(g_mode));
+}
+
+static void streamOneFrame() {
+  if (!g_wsEnabled || !g_wsConnected) return;
+  unsigned long nowMs = millis();
+  if (nowMs - g_lastFrameMs < FRAME_INTERVAL_MS) return;
+  g_lastFrameMs = nowMs;
+
+  int64_t tCapUs = esp_timer_get_time();
+  camera_fb_t* fb = esp_camera_fb_get();
+  if (!fb) {
+    LOGLN("[WARN] Khong lay duoc framebuffer camera");
+    return;
+  }
+
+  size_t packetLen = 8 + fb->len;
+  if (!ensureWsBuffer(packetLen)) {
+    esp_camera_fb_return(fb);
+    LOGF("[WARN] Anh JPEG qua lon (%u bytes)\n", (unsigned)fb->len);
+    return;
+  }
+
+  uint32_t seq = ++g_frameSeq;
+  uint32_t tCapMs = (uint32_t)(tCapUs / 1000ULL);
+  writeU32LE(g_wsSendBuf, seq);
+  writeU32LE(g_wsSendBuf + 4, tCapMs);
+  memcpy(g_wsSendBuf + 8, fb->buf, fb->len);
+  esp_camera_fb_return(fb);
+
+  FrameMetricSlot& slot = g_ring[seq % RING_BUF_SIZE];
+  if (slot.valid && !slot.acked) {
+    g_winDroppedFrames++;
+  }
+  slot.frame_seq = seq;
+  slot.t_capture_us = tCapUs;
+  slot.t_send_us = esp_timer_get_time();
+  slot.valid = true;
+  slot.acked = false;
+
+  bool sent = g_ws.sendBIN(g_wsSendBuf, packetLen);
+  if (sent) {
+    g_winSentFrames++;
+  } else {
+    slot.valid = false;
+    g_winDroppedFrames++;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// MQTT Control Plane (status, telemetry, command, ack, feedback)
+// ---------------------------------------------------------------------------
+static void publishAck(const String& cmdId, bool ok, const char* errorMsg = nullptr) {
+  if (!g_mqtt.connected()) return;
+  JsonDocument doc;
+  doc["cmd_id"] = cmdId;
+  doc["ok"] = ok;
+  doc["mode"] = modeToString(g_mode);
+  doc["flash_level"] = g_flashLevel;
+  if (errorMsg != nullptr) {
+    doc["error"] = errorMsg;
+  }
+  char out[320];
+  size_t n = serializeJson(doc, out, sizeof(out));
+  g_mqtt.publish(g_topicAck.c_str(), (const uint8_t*)out, n, false);
+}
+
+static void publishTelemetry() {
+  if (!g_mqtt.connected()) return;
+
+  int64_t nowUs = esp_timer_get_time();
+  float winSec = (float)(nowUs - g_winStartUs) / 1000000.0f;
+  float captureFps = (winSec > 0.2f && g_mode != DeviceMode::IDLE)
+                         ? ((float)g_winSentFrames / winSec)
+                         : 0.0f;
+  float dropRate = (g_winSentFrames > 0)
+                       ? min(1.0f, (float)g_winDroppedFrames / (float)g_winSentFrames)
+                       : 0.0f;
+  float rttP50 = computeRttP50Ms();
+
+  JsonDocument doc;
+  doc["mode"] = modeToString(g_mode);
+  doc["wifi_rssi"] = WiFi.RSSI();
+  doc["free_heap_kb"] = (uint32_t)(ESP.getFreeHeap() / 1024);
+  doc["flash_level"] = g_flashLevel;
+  doc["uptime_sec"] = (uint32_t)(nowUs / 1000000ULL);
+  doc["capture_fps"] = roundf(captureFps * 100.0f) / 100.0f;
+  doc["rtt_p50_ms"] = roundf(rttP50 * 100.0f) / 100.0f;
+  doc["drop_rate"] = roundf(dropRate * 1000.0f) / 1000.0f;
+
+  char out[384];
+  size_t n = serializeJson(doc, out, sizeof(out));
+  g_mqtt.publish(g_topicTelemetry.c_str(), (const uint8_t*)out, n, false);
+  LOGF("[TELEMETRY] %s\n", out);
+  resetMetricsWindow();
+}
+
+static void executeSnapshotUpload(const String& cmdId) {
+  // Xả 1 frame đệm cũ để lấy ảnh mới nhất ngay tại thời điểm bấm Snapshot
+  camera_fb_t* stale = esp_camera_fb_get();
+  if (stale) esp_camera_fb_return(stale);
+
+  camera_fb_t* fb = esp_camera_fb_get();
+  if (!fb) {
+    publishAck(cmdId, false, "camera_capture_failed");
+    return;
+  }
+
+  HTTPClient http;
+  String url;
+#ifdef USE_CLOUD_TLS
+  WiFiClientSecure httpClient;
+  httpClient.setCACert(AWS_ROOT_CA);
+  url = String("https://") + SERVER_HOST + ":" + String(SERVER_PORT) +
+        "/api/v1/devices/" + DEVICE_ID + "/snapshot";
+#else
+  WiFiClient httpClient;
+  url = String("http://") + SERVER_HOST + ":" + String(SERVER_PORT) +
+        "/api/v1/devices/" + DEVICE_ID + "/snapshot";
+#endif
+
+  http.setTimeout(8000);
+  bool ok = false;
+  int httpCode = -1;
+  if (http.begin(httpClient, url)) {
+    http.addHeader("Content-Type", "image/jpeg");
+    http.addHeader("X-Device-Token", DEVICE_TOKEN);
+    httpCode = http.POST(fb->buf, fb->len);
+    ok = (httpCode >= 200 && httpCode < 300);
+    http.end();
+  }
+  esp_camera_fb_return(fb);
+
+  if (ok) {
+    LOGF("[SNAPSHOT] Da gui len RAM server (HTTP %d), giu nguyen mode=%s\n",
+         httpCode, modeToString(g_mode));
+    publishAck(cmdId, true);
+  } else {
+    char errBuf[48];
+    snprintf(errBuf, sizeof(errBuf), "http_post_failed_%d", httpCode);
+    LOGF("[SNAPSHOT] Loi gui anh (%s)\n", errBuf);
+    publishAck(cmdId, false, errBuf);
+  }
+}
+
+static void onMqttMessage(char* topic, byte* payload, unsigned int length) {
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, payload, length);
+  if (err) {
+    LOGF("[MQTT] Loi parse JSON tren %s: %s\n", topic, err.c_str());
+    return;
+  }
+
+  if (strcmp(topic, g_topicCommand.c_str()) == 0) {
+    String cmdId = doc["cmd_id"] | "";
+    const char* action = doc["action"] | "";
+    LOGF("[MQTT CMD] action=%s cmd_id=%s\n", action, cmdId.c_str());
+
+    if (strcmp(action, "SET_MODE") == 0) {
+      DeviceMode target;
+      if (parseMode(doc["mode"] | "", target)) {
+        applyDeviceMode(target);
+        publishAck(cmdId, true);
+      } else {
+        publishAck(cmdId, false, "invalid_mode");
+      }
+    } else if (strcmp(action, "SET_FLASH") == 0 || strcmp(action, "FLASH") == 0) {
+      int lvl = doc["flash_level"] | 0;
+      lvl = constrain(lvl, 0, 255);
+      setFlashLevel((uint8_t)lvl);
+      publishAck(cmdId, true);
+    } else if (strcmp(action, "SNAPSHOT") == 0) {
+      g_snapshotCmdId = cmdId;
+      g_pendingSnapshot = true;
+    } else if (strcmp(action, "REBOOT") == 0) {
+      publishAck(cmdId, true);
+      g_pendingReboot = true;
+      g_rebootAtMs = millis() + 300;
+    } else {
+      publishAck(cmdId, false, "unknown_action");
+    }
+  } else if (strcmp(topic, g_topicFeedback.c_str()) == 0) {
+    const char* st = doc["status"] | "";
+    const char* empName = doc["employee_name"] | "";
+    LOGF("[FEEDBACK] status=%s name=%s\n", st, empName);
+    if (strcmp(st, "SUCCESS") == 0) {
+      triggerStatusBlink(1, 250);
+    } else if (strcmp(st, "DEBOUNCE") == 0) {
+      triggerStatusBlink(2, 120);
+    } else {
+      triggerStatusBlink(4, 90);  // UNKNOWN / LIVENESS_FAIL
+    }
+  }
+}
+
+static void ensureWifiConnected() {
+  if (WiFi.status() == WL_CONNECTED) return;
+  unsigned long now = millis();
+  if (now - g_lastWifiRetryMs < WIFI_RETRY_MS) return;
+  g_lastWifiRetryMs = now;
+  LOGF("[WIFI] Dang ket noi %s...\n", WIFI_SSID);
+  WiFi.disconnect(false);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+}
+
+static void ensureMqttConnected() {
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (g_mqtt.connected()) return;
+
+  unsigned long now = millis();
+  if (now - g_lastMqttRetryMs < MQTT_RETRY_MS) return;
+  g_lastMqttRetryMs = now;
+
+  String clientId = String("esp32-") + DEVICE_ID;
+  const char* lwtPayload = "{\"status\":\"OFFLINE\"}";
+
+  LOGF("[MQTT] Dang ket noi %s:%d...\n", MQTT_HOST, MQTT_PORT);
+  // LWT QoS 1, Retained = true
+  bool connected = g_mqtt.connect(
+      clientId.c_str(),
+      nullptr,
+      nullptr,
+      g_topicStatus.c_str(),
+      1,
+      true,
+      lwtPayload
+  );
+
+  if (connected) {
+    LOGLN("[MQTT] Ket noi thanh cong");
+    g_mqtt.subscribe(g_topicCommand.c_str(), 1);
+    g_mqtt.subscribe(g_topicFeedback.c_str(), 1);
+    // Báo ONLINE retained + đẩy telemetry ngay để đồng bộ mode=IDLE sau reboot
+    g_mqtt.publish(g_topicStatus.c_str(), "{\"status\":\"ONLINE\"}", true);
+    publishTelemetry();
+    g_lastTelemetryMs = millis();
+  } else {
+    LOGF("[MQTT] Loi ket noi rc=%d\n", g_mqtt.state());
+  }
+}
+
+// ---------------------------------------------------------------------------
+// setup() & loop()
+// ---------------------------------------------------------------------------
+void setup() {
+  btStop();  // Tắt Bluetooth để giữ tối đa Internal DRAM
+
+#if ENABLE_SERIAL_DEBUG
+  Serial.begin(SERIAL_BAUD);
+  delay(200);
+#endif
+  LOGLN("\n=== ESP32-CAM Face Attendance IoT ===");
+
+  initFlashAndStatusLed();
+
+  if (!initCamera()) {
+    LOGLN("[FATAL] Khoi tao camera that bai, khoi dong lai sau 5s...");
+    delay(5000);
+    ESP.restart();
+  }
+
+  if (!ensureWsBuffer(WS_SEND_BUF_INIT_BYTES)) {
+    LOGLN("[WARN] Khong cap phat duoc WS send buffer ban dau");
+  }
+
+  g_topicTelemetry = String("devices/") + DEVICE_ID + "/telemetry";
+  g_topicStatus    = String("devices/") + DEVICE_ID + "/status";
+  g_topicCommand   = String("devices/") + DEVICE_ID + "/command";
+  g_topicAck       = String("devices/") + DEVICE_ID + "/ack";
+  g_topicFeedback  = String("devices/") + DEVICE_ID + "/feedback";
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);  // Tắt modem sleep để giảm jitter độ trễ WS/MQTT
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+#ifdef USE_CLOUD_TLS
+  mqttNetClient.setCACert(AWS_ROOT_CA);
+  mqttNetClient.setCertificate(AWS_DEVICE_CERT);
+  mqttNetClient.setPrivateKey(AWS_PRIVATE_KEY);
+#endif
+
+  g_mqtt.setServer(MQTT_HOST, MQTT_PORT);
+  g_mqtt.setBufferSize(MQTT_BUFFER_BYTES);
+  g_mqtt.setKeepAlive(MQTT_KEEPALIVE_SEC);
+  g_mqtt.setCallback(onMqttMessage);
+
+  // Luôn boot ở trạng thái IDLE (không mở WebSocket)
+  g_mode = DeviceMode::IDLE;
+  resetMetricsWindow();
+  LOGF("[BOOT] San sang | mode=IDLE | free_heap=%u KB | psram=%s\n",
+       (unsigned)(ESP.getFreeHeap() / 1024),
+       psramFound() ? "YES" : "NO");
+}
+
+void loop() {
+  ensureWifiConnected();
+  ensureMqttConnected();
+
+  if (g_mqtt.connected()) {
+    g_mqtt.loop();
+  }
+
+  if (g_pendingSnapshot) {
+    g_pendingSnapshot = false;
+    executeSnapshotUpload(g_snapshotCmdId);
+  }
+
+  if (g_pendingReboot && millis() >= g_rebootAtMs) {
+    ESP.restart();
+  }
+
+  if (g_wsEnabled && WiFi.status() == WL_CONNECTED) {
+    g_ws.loop();
+    streamOneFrame();
+  }
+
+  unsigned long now = millis();
+  if (g_mqtt.connected() && (now - g_lastTelemetryMs >= TELEMETRY_INTERVAL_MS)) {
+    g_lastTelemetryMs = now;
+    publishTelemetry();
+  }
+
+  updateStatusBlink();
+}

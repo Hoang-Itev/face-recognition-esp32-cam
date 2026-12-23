@@ -1,0 +1,421 @@
+"""
+Adapter chuyển đổi linh hoạt Local <-> AWS Production qua biến môi trường:
+  - STORAGE_BACKEND: local | s3
+  - QUEUE_BACKEND:   local | sqs
+  - MQTT_BACKEND:    local | aws_iot
+  - NOTIFY_BACKEND:  console | telegram_ses
+
+Ở GĐ 2 hoàn thiện toàn bộ nhánh `local` / `console`, để sẵn interface khung cho AWS (GĐ 6).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import shutil
+from abc import ABC, abstractmethod
+from pathlib import Path
+import uuid        # ← thêm dòng này
+
+from typing import Any, Callable
+
+
+from app.config import get_config
+
+logger = logging.getLogger(__name__)
+
+
+# ===========================================================================
+# 1. STORAGE ADAPTER (local | s3)
+# ===========================================================================
+class StorageAdapter(ABC):
+    @abstractmethod
+    def put_bytes(self, key: str, data: bytes, content_type: str = "image/jpeg") -> str:
+        """Lưu bytes theo key và trả về key đã chuẩn hóa."""
+
+    @abstractmethod
+    def get_bytes(self, key: str) -> bytes | None:
+        """Đọc bytes theo key, trả None nếu không tồn tại."""
+
+    @abstractmethod
+    def delete_object(self, key: str) -> bool:
+        """Xóa 1 object, trả True nếu đã xóa."""
+
+    @abstractmethod
+    def delete_prefix(self, prefix: str) -> int:
+        """Xóa toàn bộ object bắt đầu bằng prefix, trả số lượng đã xóa."""
+
+    @abstractmethod
+    def get_url(self, key: str, expires_in: int = 3600) -> str:
+        """Trả URL truy cập ảnh (local route hoặc S3 presigned URL)."""
+
+
+class LocalStorageAdapter(StorageAdapter):
+    def __init__(self, base_dir: str | Path):
+        self.base_dir = Path(base_dir).resolve()
+        self.base_dir.mkdir(parents=True, exist_ok=True)
+
+    def _safe_path(self, key: str) -> Path:
+        clean_key = key.lstrip("/").replace("\\", "/")
+        target = (self.base_dir / clean_key).resolve()
+        # Chặn path traversal (../)
+        if self.base_dir != target and self.base_dir not in target.parents:
+            raise ValueError(f"Storage key không hợp lệ (vượt thư mục gốc): {key}")
+        return target
+
+    def put_bytes(self, key: str, data: bytes, content_type: str = "image/jpeg") -> str:
+        clean_key = key.lstrip("/").replace("\\", "/")
+        path = self._safe_path(clean_key)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return clean_key
+
+    def get_bytes(self, key: str) -> bytes | None:
+        path = self._safe_path(key)
+        if not path.is_file():
+            return None
+        return path.read_bytes()
+
+    def delete_object(self, key: str) -> bool:
+        path = self._safe_path(key)
+        if path.is_file():
+            path.unlink()
+            return True
+        return False
+
+    def delete_prefix(self, prefix: str) -> int:
+        clean_prefix = prefix.lstrip("/").replace("\\", "/")
+        target = self._safe_path(clean_prefix)
+        removed = 0
+        if target.is_dir():
+            for p in target.rglob("*"):
+                if p.is_file():
+                    removed += 1
+            shutil.rmtree(target, ignore_errors=True)
+            return removed
+        parent = target.parent
+        if parent.is_dir():
+            stem = target.name
+            for p in parent.iterdir():
+                if p.name.startswith(stem) and p.is_file():
+                    p.unlink()
+                    removed += 1
+        return removed
+
+    def get_url(self, key: str, expires_in: int = 3600) -> str:
+        clean_key = key.lstrip("/").replace("\\", "/")
+        return f"/api/v1/media/{clean_key}"
+
+
+class S3StorageAdapter(StorageAdapter):
+    """Khung AWS S3 — hoàn thiện logic boto3 & presigned URL ở GĐ 6."""
+
+    def __init__(self, bucket: str, region: str = "ap-southeast-1"):
+        self.bucket = bucket
+        self.region = region
+
+    def put_bytes(self, key: str, data: bytes, content_type: str = "image/jpeg") -> str:
+        raise NotImplementedError("S3StorageAdapter.put_bytes sẽ được hoàn thiện ở GĐ 6.")
+
+    def get_bytes(self, key: str) -> bytes | None:
+        raise NotImplementedError("S3StorageAdapter.get_bytes sẽ được hoàn thiện ở GĐ 6.")
+
+    def delete_object(self, key: str) -> bool:
+        raise NotImplementedError("S3StorageAdapter.delete_object sẽ được hoàn thiện ở GĐ 6.")
+
+    def delete_prefix(self, prefix: str) -> int:
+        raise NotImplementedError("S3StorageAdapter.delete_prefix sẽ được hoàn thiện ở GĐ 6.")
+
+    def get_url(self, key: str, expires_in: int = 3600) -> str:
+        raise NotImplementedError("S3StorageAdapter.get_url sẽ được hoàn thiện ở GĐ 6.")
+
+
+# ===========================================================================
+# 2. QUEUE ADAPTER (local | sqs)
+# ===========================================================================
+class QueueAdapter(ABC):
+    @abstractmethod
+    def send_spoof_job(self, payload: dict[str, Any]) -> bool:
+        """Đưa job hậu kiểm MiniFASNetV2 vào hàng đợi."""
+
+    @abstractmethod
+    def receive_spoof_jobs(self, max_messages: int = 5, wait_seconds: int = 2) -> list[dict[str, Any]]:
+        """Nhận danh sách message (mỗi item có `body` và `receipt_handle`)."""
+
+    @abstractmethod
+    def delete_message(self, receipt_handle: str) -> None:
+        """Xác nhận đã xử lý xong message."""
+
+
+class LocalQueueAdapter(QueueAdapter):
+    """
+    Ở Local, api & worker_spoof chạy ở 2 container tách biệt nên PostgreSQL
+    (`attendance_logs WHERE spoof_status = 'PENDING'`) đóng vai trò hàng đợi bền vững.
+    Adapter này trả no-op thành công khi enqueue; worker_spoof sẽ poll trực tiếp DB.
+    """
+
+    def send_spoof_job(self, payload: dict[str, Any]) -> bool:
+        logger.debug("LocalQueueAdapter: job đã lưu DB PENDING (%s)", payload.get("attendance_log_id"))
+        return True
+
+    def receive_spoof_jobs(self, max_messages: int = 5, wait_seconds: int = 2) -> list[dict[str, Any]]:
+        return []
+
+    def delete_message(self, receipt_handle: str) -> None:
+        return None
+
+
+class SQSQueueAdapter(QueueAdapter):
+    """Khung AWS SQS — hoàn thiện ở GĐ 6."""
+
+    def __init__(self, queue_url: str, region: str = "ap-southeast-1"):
+        self.queue_url = queue_url
+        self.region = region
+
+    def send_spoof_job(self, payload: dict[str, Any]) -> bool:
+        raise NotImplementedError("SQSQueueAdapter.send_spoof_job sẽ được hoàn thiện ở GĐ 6.")
+
+    def receive_spoof_jobs(self, max_messages: int = 5, wait_seconds: int = 2) -> list[dict[str, Any]]:
+        raise NotImplementedError("SQSQueueAdapter.receive_spoof_jobs sẽ được hoàn thiện ở GĐ 6.")
+
+    def delete_message(self, receipt_handle: str) -> None:
+        raise NotImplementedError("SQSQueueAdapter.delete_message sẽ được hoàn thiện ở GĐ 6.")
+
+
+# ===========================================================================
+# 3. MQTT ADAPTER (local | aws_iot)
+# ===========================================================================
+class MQTTAdapter(ABC):
+    @abstractmethod
+    def connect(self) -> None:
+        """Mở kết nối broker."""
+
+    @abstractmethod
+    def publish(self, topic: str, payload: dict[str, Any], qos: int = 1, retain: bool = False) -> bool:
+        """Gửi JSON payload lên topic MQTT."""
+
+    @abstractmethod
+    def subscribe(self, topic: str, callback: Callable[[str, dict[str, Any]], None], qos: int = 1) -> None:
+        """Đăng ký lắng nghe topic MQTT."""
+
+    @abstractmethod
+    def disconnect(self) -> None:
+        """Đóng kết nối sạch."""
+    
+    # Thêm 2 method vào cuối class MQTTAdapter (dưới def disconnect):
+    async def send_command(self, device_id: str, action: str, **kwargs: Any) -> str:
+        cmd_id = f"cmd-{uuid.uuid4().hex[:12]}"
+        payload: dict[str, Any] = {"cmd_id": cmd_id, "action": action, **kwargs}
+        self.publish(f"devices/{device_id}/command", payload, qos=1)
+        return cmd_id
+
+    async def send_feedback(
+        self,
+        device_id: str,
+        status: str,
+        employee_name: str | None = None,
+    ) -> None:
+        payload: dict[str, Any] = {"status": status}
+        if employee_name is not None:
+            payload["employee_name"] = employee_name
+        self.publish(f"devices/{device_id}/feedback", payload, qos=1)
+
+
+class LocalMQTTAdapter(MQTTAdapter):
+    def __init__(self, host: str = "mosquitto", port: int = 1883, client_id: str = "attendance-backend"):
+        self.host = host
+        self.port = int(port)
+        self.client_id = client_id
+        self._client: Any = None
+        self._callbacks: list[tuple[str, Callable[[str, dict[str, Any]], None]]] = []
+
+    def _topic_matches(self, pattern: str, topic: str) -> bool:
+        pat_parts = pattern.split("/")
+        top_parts = topic.split("/")
+        for i, p in enumerate(pat_parts):
+            if p == "#":
+                return True
+            if i >= len(top_parts):
+                return False
+            if p != "+" and p != top_parts[i]:
+                return False
+        return len(pat_parts) == len(top_parts)
+
+    def connect(self) -> None:
+        import paho.mqtt.client as mqtt
+
+        if self._client is not None:
+            return
+        client = mqtt.Client(
+            callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
+            client_id=self.client_id,
+        )
+
+        def _on_connect(cl, userdata, flags, reason_code, properties=None):
+            logger.info("LocalMQTTAdapter kết nối %s:%s (rc=%s)", self.host, self.port, reason_code)
+            for pattern, _ in self._callbacks:
+                cl.subscribe(pattern, qos=1)
+
+        def _on_message(cl, userdata, msg):
+            try:
+                payload = json.loads(msg.payload.decode("utf-8"))
+            except Exception:
+                payload = {"raw": msg.payload.decode("utf-8", errors="replace")}
+            for pattern, cb in self._callbacks:
+                if self._topic_matches(pattern, msg.topic):
+                    try:
+                        cb(msg.topic, payload)
+                    except Exception as exc:
+                        logger.exception("Lỗi callback MQTT topic=%s: %s", msg.topic, exc)
+
+        client.on_connect = _on_connect
+        client.on_message = _on_message
+        client.connect_async(self.host, self.port, keepalive=60)
+        client.loop_start()
+        self._client = client
+
+    def publish(self, topic: str, payload: dict[str, Any], qos: int = 1, retain: bool = False) -> bool:
+        if self._client is None:
+            logger.warning("LocalMQTTAdapter chưa connect, bỏ qua publish %s", topic)
+            return False
+        info = self._client.publish(topic, json.dumps(payload), qos=qos, retain=retain)
+        return info.rc == 0
+
+    def subscribe(self, topic: str, callback: Callable[[str, dict[str, Any]], None], qos: int = 1) -> None:
+        self._callbacks.append((topic, callback))
+        if self._client is not None:
+            self._client.subscribe(topic, qos=qos)
+
+    def disconnect(self) -> None:
+        if self._client is not None:
+            try:
+                self._client.loop_stop()
+                self._client.disconnect()
+            finally:
+                self._client = None
+
+
+class AWSIoTMQTTAdapter(MQTTAdapter):
+    """Khung AWS IoT Core (TLS 8883 + X.509) — hoàn thiện ở GĐ 6."""
+
+    def __init__(self, endpoint: str, client_id: str, root_ca: str, cert: str, private_key: str):
+        self.endpoint = endpoint
+        self.client_id = client_id
+        self.root_ca = root_ca
+        self.cert = cert
+        self.private_key = private_key
+
+    def connect(self) -> None:
+        raise NotImplementedError("AWSIoTMQTTAdapter.connect sẽ được hoàn thiện ở GĐ 6.")
+
+    def publish(self, topic: str, payload: dict[str, Any], qos: int = 1, retain: bool = False) -> bool:
+        raise NotImplementedError("AWSIoTMQTTAdapter.publish sẽ được hoàn thiện ở GĐ 6.")
+
+    def subscribe(self, topic: str, callback: Callable[[str, dict[str, Any]], None], qos: int = 1) -> None:
+        raise NotImplementedError("AWSIoTMQTTAdapter.subscribe sẽ được hoàn thiện ở GĐ 6.")
+
+    def disconnect(self) -> None:
+        return None
+
+
+# ===========================================================================
+# 4. NOTIFIER ADAPTER (console | telegram_ses)
+# ===========================================================================
+class NotifierAdapter(ABC):
+    @abstractmethod
+    async def send_alert(self, title: str, message: str, image_bytes: bytes | None = None) -> bool:
+        """Gửi cảnh báo tức thời (Telegram / Console)."""
+
+    @abstractmethod
+    async def send_email(self, recipients: list[str], subject: str, html_body: str) -> bool:
+        """Gửi email báo cáo cuối ngày (Amazon SES / Console)."""
+    
+    # Thêm vào cuối class NotifierAdapter:
+    async def send_telegram(
+        self,
+        event_type: str,
+        text: str,
+        image_bytes: bytes | None = None,
+    ) -> bool:
+        return await self.send_alert(event_type, text, image_bytes=image_bytes)
+
+# Cập nhật chữ ký send_email trong NotifierAdapter, ConsoleNotifier, TelegramSESNotifier:
+    async def send_email(
+        self,
+        recipients: list[str],
+        subject: str,
+        body_html: str,
+        body_text: str = "",
+    ) -> bool:
+        logger.info("[EMAIL] To=%s | Subject=%s | Len=%d bytes", recipients, subject, len(body_html))
+        return True
+
+
+class ConsoleNotifier(NotifierAdapter):
+    async def send_alert(self, title: str, message: str, image_bytes: bytes | None = None) -> bool:
+        size_kb = round(len(image_bytes) / 1024, 1) if image_bytes else 0.0
+        logger.info("[ALERT][%s] %s (image=%.1f KB)", title, message, size_kb)
+        return True
+
+    async def send_email(self, recipients: list[str], subject: str, html_body: str) -> bool:
+        logger.info("[EMAIL] To=%s | Subject=%s | Len=%d bytes", recipients, subject, len(html_body))
+        return True
+
+
+class TelegramSESNotifier(NotifierAdapter):
+    """Khung Telegram Bot API + Amazon SES — hoàn thiện ở GĐ 6."""
+
+    def __init__(self, bot_token: str, chat_id: str, sender_email: str, region: str = "ap-southeast-1"):
+        self.bot_token = bot_token
+        self.chat_id = chat_id
+        self.sender_email = sender_email
+        self.region = region
+
+    async def send_alert(self, title: str, message: str, image_bytes: bytes | None = None) -> bool:
+        raise NotImplementedError("TelegramSESNotifier.send_alert sẽ được hoàn thiện ở GĐ 6.")
+
+    async def send_email(self, recipients: list[str], subject: str, html_body: str) -> bool:
+        raise NotImplementedError("TelegramSESNotifier.send_email sẽ được hoàn thiện ở GĐ 6.")
+
+
+# ===========================================================================
+# FACTORY HELPERS
+# ===========================================================================
+def get_storage() -> StorageAdapter:
+    cfg = get_config()
+    if cfg.storage_backend == "s3":
+        return S3StorageAdapter(bucket=cfg.s3_bucket, region=cfg.aws_region)
+    return LocalStorageAdapter(base_dir=cfg.local_storage_dir)
+
+
+def get_queue() -> QueueAdapter:
+    cfg = get_config()
+    if cfg.queue_backend == "sqs":
+        return SQSQueueAdapter(queue_url=cfg.sqs_queue_url, region=cfg.aws_region)
+    return LocalQueueAdapter()
+
+
+def get_mqtt(client_id_suffix: str = "") -> MQTTAdapter:
+    cfg = get_config()
+    cid = f"{cfg.iot_client_id}{client_id_suffix}" if client_id_suffix else cfg.iot_client_id
+    if cfg.mqtt_backend == "aws_iot":
+        return AWSIoTMQTTAdapter(
+            endpoint=cfg.iot_endpoint,
+            client_id=cid,
+            root_ca=cfg.iot_root_ca_path,
+            cert=cfg.iot_cert_path,
+            private_key=cfg.iot_private_key_path,
+        )
+    return LocalMQTTAdapter(host=cfg.mqtt_host, port=cfg.mqtt_port, client_id=cid)
+
+
+def get_notifier() -> NotifierAdapter:
+    cfg = get_config()
+    if cfg.notify_backend == "telegram_ses":
+        return TelegramSESNotifier(
+            bot_token=cfg.telegram_bot_token,
+            chat_id=cfg.telegram_chat_id,
+            sender_email=cfg.ses_sender_email,
+            region=cfg.aws_region,
+        )
+    return ConsoleNotifier()
