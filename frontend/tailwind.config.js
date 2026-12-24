@@ -4,74 +4,53 @@ export default {
   theme: {
     extend: {
       colors: {
-        paper: {
-          50: "#FFFDF9",
-          100: "#FAF6EE",
-          200: "#F4F1EA",
-          300: "#EDE8DD",
-          400: "#DFD9CE",
-          500: "#C9C1B2",
+        smoke: {
+          950: "#050608",
+          900: "#08090C",
+          850: "#0C0E12",
+          800: "#111318",
+          750: "#161A22",
+          700: "#1E2230",
+          600: "#2A2F3E",
         },
-        graphite: {
-          DEFAULT: "#1A1916",
-          2: "#6B665C",
-          3: "#9A9488",
+        ash: {
+          500: "#8A8F9E",
+          400: "#A8ADBB",
+          300: "#C4C8D4",
+          200: "#E2E4EA",
         },
-        accent: {
-          DEFAULT: "#D94E28",
-          hi: "#B93E1C",
-          lo: "#9A2F12",
-          soft: "rgba(217, 78, 40, 0.12)",
-        },
-        success: {
-          DEFAULT: "#16794C",
-          soft: "rgba(22, 121, 76, 0.12)",
-        },
-        warn: {
-          DEFAULT: "#B86B00",
-          soft: "rgba(184, 107, 0, 0.12)",
-        },
-        danger: {
-          DEFAULT: "#C2272D",
-          soft: "rgba(194, 39, 45, 0.12)",
-        },
-        info: {
-          DEFAULT: "#1D5B79",
-          soft: "rgba(29, 91, 121, 0.12)",
-        },
-        manual: {
-          DEFAULT: "#6B5B9A",
-          soft: "rgba(107, 91, 154, 0.12)",
+        neon: {
+          pink: "#FF2D95",
+          cyan: "#00E5FF",
+          orange: "#FF6B35",
+          green: "#3DD68C",
+          yellow: "#FFB703",
+          red: "#FF433D",
         },
       },
       fontFamily: {
-        sans: ['"Plus Jakarta Sans"', "system-ui", "-apple-system", "sans-serif"],
-        mono: ['"JetBrains Mono"', "ui-monospace", "SFMono-Regular", "monospace"],
-      },
-      borderRadius: {
-        xs: "2px",
-        sm: "4px",
-        md: "6px",
-        lg: "10px",
-        pill: "999px",
+        sans: ["'Space Grotesk'", "system-ui", "sans-serif"],
+        mono: ["'JetBrains Mono'", "monospace"],
       },
       boxShadow: {
-        "elev-0": "0 0 0 1px #DFD9CE",
-        "elev-1": "0 0 0 1px #DFD9CE, 0 1px 3px rgba(26, 25, 22, 0.04)",
-        "elev-2": "0 4px 12px rgba(26, 25, 22, 0.08), 0 0 0 1px rgba(201, 193, 178, 0.65)",
-        "elev-3": "0 12px 32px rgba(26, 25, 22, 0.14), 0 0 0 1px rgba(201, 193, 178, 0.7)",
+        "glow-pink": "0 0 30px rgba(255,45,149,.35)",
+        "glow-cyan": "0 0 30px rgba(0,229,255,.35)",
+        "glow-green": "0 0 30px rgba(61,214,140,.35)",
+        "panel": "0 20px 60px -20px rgba(0,0,0,.8)",
       },
-      transitionDuration: {
-        fast: "120ms",
-        std: "200ms",
-        emphasis: "300ms",
-        slow: "400ms",
+      keyframes: {
+        pulseGlow: {
+          "0%,100%": { boxShadow: "0 0 0 0 rgba(61,214,140,.7)" },
+          "70%": { boxShadow: "0 0 0 8px rgba(61,214,140,0)" },
+        },
+        fadeUp: {
+          "0%": { opacity: "0", transform: "translateY(12px)" },
+          "100%": { opacity: "1", transform: "translateY(0)" },
+        },
       },
-      transitionTimingFunction: {
-        std: "cubic-bezier(0.2, 0, 0, 1)",
-        enter: "cubic-bezier(0, 0, 0.2, 1)",
-        exit: "cubic-bezier(0.4, 0, 1, 1)",
-        spring: "cubic-bezier(0.34, 1.56, 0.64, 1)",
+      animation: {
+        "pulse-glow": "pulseGlow 1.6s infinite",
+        "fade-up": "fadeUp .5s ease-out forwards",
       },
     },
   },

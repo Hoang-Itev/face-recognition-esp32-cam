@@ -31,6 +31,9 @@ services:
   api:
     ports:
       - "8000:8000"
+    environment:
+      ADMIN_USERNAME: "admin"
+      ADMIN_PASSWORD_HASH: "$$2b$$12$$TZ70gcIAVPoThn4bD82gMexRQhlVUZtfMwKfBHzS514Uuw.hB1c3O"
     volumes:
       - ./backend/app:/app/app
       - ./backend/weights:/app/weights:ro
