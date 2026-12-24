@@ -1,7 +1,7 @@
 """
 Database layer thuần asyncpg + pgvector (KHÔNG ORM).
 Đáp ứng đầy đủ contract test_03_db_timesheet.py (search_best_embedding, get_absent_employees)
-và các hàm CRUD/nghiệp vụ cốt lõi cho GĐ 3.
+và hỗ trợ bảo vệ mẫu sinh trắc học PolyProtect (IEEE TIFS 2022) qua POLYPROTECT_ENABLED.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ import numpy as np
 from pgvector.asyncpg import register_vector
 
 from app.config import VN_TZ, get_config, get_default_settings
+from app.polyprotect import decrypt_int_list, match_1_to_n
 
 
 def _to_vec_list(vec: list[float] | np.ndarray) -> list[float]:
@@ -58,17 +59,104 @@ async def close_db_pool(pool: asyncpg.Pool | None) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 1. Truy vấn pgvector 1:N (KHÔNG dùng CENTROID, chỉ is_active = TRUE)
+# 1. Truy vấn nhận diện 1:N (tự động rẽ nhánh PolyProtect hoặc pgvector 128-D)
 # ---------------------------------------------------------------------------
+async def _load_active_protected_candidates(
+    pool: asyncpg.Pool,
+    exclude_employee_id: uuid.UUID | None = None,
+) -> list[dict[str, Any]]:
+    cfg = get_config()
+    async with pool.acquire() as conn:
+        if exclude_employee_id is None:
+            rows = await conn.fetch(
+                """
+                SELECT
+                    e.id AS employee_id,
+                    e.employee_code,
+                    e.full_name,
+                    e.avatar_s3_key,
+                    pk.param_m,
+                    pk.param_overlap,
+                    pk.coeffs_enc,
+                    pk.exps_enc,
+                    pfe.template
+                FROM protected_face_embeddings pfe
+                JOIN polyprotect_keys pk
+                  ON pk.employee_id = pfe.employee_id
+                 AND pk.key_version = pfe.key_version
+                JOIN employees e ON e.id = pfe.employee_id
+                WHERE e.is_active = TRUE;
+                """
+            )
+        else:
+            rows = await conn.fetch(
+                """
+                SELECT
+                    e.id AS employee_id,
+                    e.employee_code,
+                    e.full_name,
+                    e.avatar_s3_key,
+                    pk.param_m,
+                    pk.param_overlap,
+                    pk.coeffs_enc,
+                    pk.exps_enc,
+                    pfe.template
+                FROM protected_face_embeddings pfe
+                JOIN polyprotect_keys pk
+                  ON pk.employee_id = pfe.employee_id
+                 AND pk.key_version = pfe.key_version
+                JOIN employees e ON e.id = pfe.employee_id
+                WHERE e.is_active = TRUE
+                  AND e.id <> $1;
+                """,
+                exclude_employee_id,
+            )
+
+    key_cache: dict[uuid.UUID, tuple[list[int], list[int]]] = {}
+    candidates: list[dict[str, Any]] = []
+    for r in rows:
+        eid = r["employee_id"]
+        if eid not in key_cache:
+            coeffs = decrypt_int_list(r["coeffs_enc"], cfg.polyprotect_master_key)
+            exps = decrypt_int_list(r["exps_enc"], cfg.polyprotect_master_key)
+            key_cache[eid] = (coeffs, exps)
+        coeffs, exps = key_cache[eid]
+        candidates.append(
+            {
+                "employee_id": eid,
+                "employee_code": r["employee_code"],
+                "full_name": r["full_name"],
+                "avatar_s3_key": r["avatar_s3_key"],
+                "param_m": int(r["param_m"]),
+                "param_overlap": int(r["param_overlap"]),
+                "coeffs": coeffs,
+                "exps": exps,
+                "template": r["template"],
+            }
+        )
+    return candidates
+
+
 async def search_best_embedding(
     pool: asyncpg.Pool,
     query_vec: list[float] | np.ndarray,
 ) -> dict[str, Any] | None:
     """
-    Tìm ảnh đơn trong `face_embeddings` có Cosine Similarity lớn nhất với `query_vec`
+    Tìm mẫu khuôn mặt có Cosine Similarity lớn nhất với `query_vec`
     thuộc nhân viên đang hoạt động (`employees.is_active = TRUE`).
     Trả về `{"employee_id": UUID, "full_name": str, "score": float}` hoặc `None`.
     """
+    if get_config().polyprotect_enabled:
+        candidates = await _load_active_protected_candidates(pool)
+        hit = match_1_to_n(query_vec, candidates)
+        if hit is None:
+            return None
+        return {
+            "employee_id": hit["employee_id"],
+            "full_name": hit["full_name"],
+            "score": float(hit["score"]),
+        }
+
     vec_list = _to_vec_list(query_vec)
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
@@ -93,12 +181,19 @@ async def search_best_embedding(
         "score": float(row["score"]),
     }
 
+
 async def search_duplicate_embedding(
     pool: asyncpg.Pool,
     query_vec: list[float] | np.ndarray,
     exclude_employee_id: uuid.UUID | None = None,
 ) -> dict[str, Any] | None:
     """Kiểm tra trùng lặp chéo với nhân viên khác đang hoạt động (is_active = TRUE)."""
+    if get_config().polyprotect_enabled:
+        candidates = await _load_active_protected_candidates(
+            pool, exclude_employee_id=exclude_employee_id
+        )
+        return match_1_to_n(query_vec, candidates)
+
     vec_list = _to_vec_list(query_vec)
     async with pool.acquire() as conn:
         if exclude_employee_id is None:

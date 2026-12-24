@@ -33,6 +33,7 @@ services:
       - "8000:8000"
     volumes:
       - ./backend/app:/app/app
+      - ./backend/tests:/app/tests:ro 
       - ./backend/weights:/app/weights:ro
       - ./local_storage:/app/local_storage
     depends_on:

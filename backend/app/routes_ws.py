@@ -12,6 +12,7 @@ import asyncio
 import inspect
 import json
 import logging
+import math
 import struct
 import time
 import uuid
@@ -469,6 +470,7 @@ async def ws_camera(ws: WebSocket, device_id: str) -> None:
 
     slot = _LatestFrameSlot()
     fps_window_ts: list[float] = []
+    done_info_by_tid: dict[Any, dict[str, Any]] = {}
 
     async def _processor() -> None:
         while True:
@@ -507,18 +509,31 @@ async def ws_camera(ws: WebSocket, device_id: str) -> None:
                 elif mode in ("ATTENDANCE", "LIVE_PREVIEW"):
                     pipeline = app.state.get_pipeline(device_id)
                     if pipeline is not None:
+                        pipe_kwargs: dict[str, Any] = {
+                            "mode": mode,
+                            "preview_submode": submode,
+                            "device_id": device_id,
+                        }
+                        try:
+                            sig = inspect.signature(pipeline.process_frame)
+                            if "include_landmarks_in_spoof" in sig.parameters or any(
+                                p.kind == inspect.Parameter.VAR_KEYWORD
+                                for p in sig.parameters.values()
+                            ):
+                                pipe_kwargs["include_landmarks_in_spoof"] = (
+                                    ws_manager.has_kiosk_clients(device_id)
+                                )
+                        except (TypeError, ValueError):
+                            pass
+
                         result = await asyncio.to_thread(
                             pipeline.process_frame,
                             frame_bgr,
-                            mode=mode,
-                            preview_submode=submode,
-                            device_id=device_id,
-                            include_landmarks_in_spoof=ws_manager.has_kiosk_clients(device_id),
+                            **pipe_kwargs,
                         )
                         boxes = result.get("boxes", [])
 
                         if mode == "ATTENDANCE":
-                            msg_by_tid: dict[Any, str] = {}
                             for rec in result.get("recognitions", []):
                                 att_res = await att_service.record_recognition(
                                     employee_id=rec["employee_id"],
@@ -527,7 +542,10 @@ async def ws_camera(ws: WebSocket, device_id: str) -> None:
                                     crop_27x_bgr=rec.get("crop_27x_bgr"),
                                     active_challenges=rec.get("active_challenges") or [],
                                 )
-                                msg_by_tid[rec.get("track_id")] = att_res.get("message", "")
+                                done_info_by_tid[rec.get("track_id")] = {
+                                    "message": att_res.get("message", ""),
+                                    "attendance_status": att_res.get("status", ""),
+                                }
                                 if att_res["status"] == "RECORDED":
                                     await mqtt_handler.send_feedback(
                                         device_id, "SUCCESS", employee_name=rec.get("employee_name")
@@ -577,9 +595,22 @@ async def ws_camera(ws: WebSocket, device_id: str) -> None:
                                 fb = "UNKNOWN" if vio["type"] == "UNKNOWN_FACE" else "LIVENESS_FAIL"
                                 await mqtt_handler.send_feedback(device_id, fb)
 
+                            active_tids = {b.get("track_id") for b in boxes}
+                            for stale_tid in list(done_info_by_tid.keys()):
+                                if stale_tid not in active_tids:
+                                    done_info_by_tid.pop(stale_tid, None)
+
                             for b in boxes:
-                                if b.get("track_id") in msg_by_tid:
-                                    b["message"] = msg_by_tid[b["track_id"]]
+                                tid = b.get("track_id")
+                                if tid in done_info_by_tid:
+                                    b["message"] = done_info_by_tid[tid]["message"]
+                                    b["attendance_status"] = done_info_by_tid[tid]["attendance_status"]
+                                elif (
+                                    b.get("state") == "LIVENESS_CHALLENGE"
+                                    and b.get("remaining_sec") is not None
+                                ):
+                                    secs_left = max(1, math.ceil(float(b["remaining_sec"])))
+                                    b["instruction"] = f"{b.get('instruction', '')} ({secs_left}s)"
 
                         overlay["boxes"] = boxes
                         status_str = "PROCESSED"

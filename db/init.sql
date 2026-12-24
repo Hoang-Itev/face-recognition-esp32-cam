@@ -126,6 +126,41 @@ CREATE INDEX IF NOT EXISTS idx_face_embeddings_hnsw
     WITH (m = 16, ef_construction = 64);
 
 -- ============================================================================
+-- 3B. BẢO VỆ MẪU SINH TRẮC HỌC POLYPROTECT (Hahn & Marcel, IEEE TIFS 2022)
+-- Tách kho khóa riêng từng nhân viên và mẫu bảo vệ k chiều (không lưu 128-D gốc)
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS polyprotect_keys (
+    employee_id   UUID PRIMARY KEY REFERENCES employees(id) ON DELETE CASCADE,
+    key_version   INT NOT NULL DEFAULT 1,
+    param_m       SMALLINT NOT NULL DEFAULT 5 CHECK (param_m >= 2),
+    param_overlap SMALLINT NOT NULL DEFAULT 2 CHECK (param_overlap >= 0 AND param_overlap < param_m),
+    coeffs_enc    TEXT NOT NULL,
+    exps_enc      TEXT NOT NULL,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+DROP TRIGGER IF EXISTS trg_polyprotect_keys_updated_at ON polyprotect_keys;
+CREATE TRIGGER trg_polyprotect_keys_updated_at
+    BEFORE UPDATE ON polyprotect_keys
+    FOR EACH ROW
+    EXECUTE FUNCTION set_updated_at();
+
+CREATE TABLE IF NOT EXISTS protected_face_embeddings (
+    id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    employee_id  UUID NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
+    key_version  INT NOT NULL DEFAULT 1,
+    template     REAL[] NOT NULL,
+    pose_type    VARCHAR(16) NOT NULL CHECK (pose_type IN ('FRONTAL', 'LEFT', 'RIGHT', 'UP', 'DOWN', 'FREE')),
+    s3_key       TEXT NOT NULL,
+    yaw_deg      REAL,
+    pitch_deg    REAL,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_protected_embeddings_employee_id
+    ON protected_face_embeddings (employee_id);
+-- ============================================================================
 -- 4. THIẾT BỊ ESP32-CAM (devices)
 -- ============================================================================
 CREATE TABLE IF NOT EXISTS devices (

@@ -21,6 +21,8 @@
 #define MQTT_PORT        1883
 
 // --- Chứng chỉ X.509 cho AWS IoT Core & TLS (chỉ điền ở GĐ 6 khi bật USE_CLOUD_TLS) ---
+// --- Chứng chỉ X.509 cho AWS IoT Core & TLS (chỉ điền ở GĐ 6 khi bật USE_CLOUD_TLS) ---
+// --- Chứng chỉ X.509 cho AWS IoT Core & TLS (chỉ điền ở GĐ 6 khi bật USE_CLOUD_TLS) ---
 #ifdef USE_CLOUD_TLS
 static const char AWS_ROOT_CA[] PROGMEM = R"EOF(
 -----BEGIN CERTIFICATE-----
@@ -38,5 +40,12 @@ static const char AWS_PRIVATE_KEY[] PROGMEM = R"EOF(
 -----BEGIN RSA PRIVATE KEY-----
 PASTE_DEVICE_PRIVATE_KEY_HERE
 -----END RSA PRIVATE KEY-----
+)EOF";
+
+// Root CA cho WebSocket/HTTPS tới Caddy trên EC2 (mặc định Let's Encrypt dùng ISRG Root X1)
+static const char WEB_ROOT_CA[] PROGMEM = R"EOF(
+-----BEGIN CERTIFICATE-----
+PASTE_ISRG_ROOT_X1_PEM_HERE
+-----END CERTIFICATE-----
 )EOF";
 #endif

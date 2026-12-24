@@ -70,6 +70,8 @@ from app.schemas import (
     ViolationReviewRequest,
 )
 
+from app.polyprotect import encrypt_int_list, generate_user_params, transform_embedding
+
 logger = logging.getLogger(__name__)
 router = APIRouter()
 internal_router = APIRouter()
@@ -126,10 +128,10 @@ def _classify_enroll_pose(yaw: float, pitch: float, angles: dict[str, Any]) -> s
     """
     yaw_min = float(angles.get("yaw_min", 10.0))
     yaw_max = float(angles.get("yaw_max", 25.0))
-    up_min = float(angles.get("pitch_up_min", 10.0))
-    up_max = float(angles.get("pitch_up_max", 25.0))
-    down_min = float(angles.get("pitch_down_min", 10.0))
-    down_max = float(angles.get("pitch_down_max", 25.0))
+    up_min = float(angles.get("pitch_up_min", angles.get("pitch_min", 10.0)))
+    up_max = float(angles.get("pitch_up_max", angles.get("pitch_max", 25.0)))
+    down_min = float(angles.get("pitch_down_min", angles.get("pitch_min", 10.0)))
+    down_max = float(angles.get("pitch_down_max", angles.get("pitch_max", 25.0)))
     frontal_yaw = float(angles.get("frontal_yaw_deg", 15.0))
     frontal_pitch = float(angles.get("frontal_pitch_deg", 15.0))
 
@@ -545,6 +547,8 @@ class AttendanceService:
     ) -> dict[str, Any]:
         emp_uuid = uuid.UUID(str(employee_id))
         ts = scanned_at or datetime.now(VN_TZ)
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=VN_TZ)
         wd = ts.astimezone(VN_TZ).date()
 
         dev = await get_device_by_code(self.db_pool, device_id)
@@ -652,15 +656,15 @@ class AttendanceService:
 
         if self.queue is not None and s3_key:
             try:
-                self.queue.send_spoof_job(
-                    {
-                        "attendance_id": str(log_row["id"]),
-                        "employee_id": str(emp_uuid),
-                        "s3_key": s3_key,
-                        "device_id": device_id,
-                        "enqueued_perf_ts": time.perf_counter(),
-                    }
-                )
+                job_payload = {
+                    "attendance_id": str(log_row["id"]),
+                    "employee_id": str(emp_uuid),
+                    "s3_key": s3_key,
+                    "device_id": device_id,
+                    "enqueued_perf_ts": time.perf_counter(),
+                    "enqueued_wall_ms": time.time() * 1000.0,
+                }
+                await asyncio.to_thread(self.queue.send_spoof_job, job_payload)
             except Exception as exc:
                 logger.warning("Lỗi enqueue spoof job: %s", exc)
 
@@ -700,6 +704,10 @@ async def health_check(request: Request):
         except Exception:
             db_ok = False
     return {
+        "polyprotect_enabled": cfg.polyprotect_enabled,
+        "polyprotect_m": cfg.polyprotect_m,
+        "polyprotect_overlap": cfg.polyprotect_overlap,
+        
         "status": "ok" if db_ok else "degraded",
         "db_ok": db_ok,
         "storage_backend": cfg.storage_backend,
@@ -902,7 +910,7 @@ async def delete_employee(employee_id: uuid.UUID, request: Request, _: str = Dep
         keys_to_delete: set[str] = set()
         if emp["avatar_s3_key"]:
             keys_to_delete.add(emp["avatar_s3_key"])
-        for tbl in ("face_embeddings", "attendance_logs", "violations"):
+        for tbl in ("face_embeddings", "protected_face_embeddings", "attendance_logs", "violations"):
             rows = await conn.fetch(
                 f"SELECT s3_key FROM {tbl} WHERE employee_id = $1 AND s3_key IS NOT NULL;",
                 employee_id,
@@ -927,11 +935,12 @@ async def list_employee_embeddings(
 ):
     pool: asyncpg.Pool = request.app.state.db_pool
     storage = request.app.state.storage
+    tbl = "protected_face_embeddings" if get_config().polyprotect_enabled else "face_embeddings"
     async with pool.acquire() as conn:
         rows = await conn.fetch(
-            """
+            f"""
             SELECT id, employee_id, pose_type, s3_key, yaw_deg, pitch_deg, created_at
-            FROM face_embeddings
+            FROM {tbl}
             WHERE employee_id = $1
             ORDER BY created_at ASC;
             """,
@@ -939,6 +948,44 @@ async def list_employee_embeddings(
         )
     return [_serialize_row(dict(r), storage) for r in rows]
 
+@router.post("/employees/{employee_id}/revoke-template")
+async def revoke_employee_template(
+    employee_id: uuid.UUID,
+    request: Request,
+    _: str = Depends(require_admin),
+):
+    """Hủy khóa (C_u, E_u) & toàn bộ mẫu bảo vệ cũ để cấp lại mẫu mới khi nghi ngờ lộ DB."""
+    pool: asyncpg.Pool = request.app.state.db_pool
+    storage = request.app.state.storage
+    async with pool.acquire() as conn:
+        emp = await conn.fetchval("SELECT id FROM employees WHERE id = $1;", employee_id)
+        if emp is None:
+            raise HTTPException(status_code=404, detail="Không tìm thấy nhân viên")
+
+        keys_to_delete: set[str] = set()
+        for tbl in ("face_embeddings", "protected_face_embeddings"):
+            rows = await conn.fetch(
+                f"SELECT s3_key FROM {tbl} WHERE employee_id = $1 AND s3_key IS NOT NULL;",
+                employee_id,
+            )
+            keys_to_delete.update(r["s3_key"] for r in rows)
+
+        async with conn.transaction():
+            await conn.execute("DELETE FROM face_embeddings WHERE employee_id = $1;", employee_id)
+            await conn.execute("DELETE FROM protected_face_embeddings WHERE employee_id = $1;", employee_id)
+            await conn.execute("DELETE FROM polyprotect_keys WHERE employee_id = $1;", employee_id)
+            await conn.execute(
+                "UPDATE employees SET is_enrolled = FALSE, enrolled_count = 0 WHERE id = $1;",
+                employee_id,
+            )
+
+    for key in keys_to_delete:
+        try:
+            await asyncio.to_thread(storage.delete_object, key)
+        except Exception as exc:
+            logger.warning("Không xóa được ảnh cũ %s: %s", key, exc)
+
+    return {"status": "REVOKED", "employee_id": str(employee_id), "removed_files": len(keys_to_delete)}
 
 class _EnrollStartBody(BaseModel):
     device_id: str
@@ -993,6 +1040,7 @@ async def _commit_enroll_samples(
         await asyncio.to_thread(storage.put_bytes, avatar_key, avatar_bytes, "image/jpeg")
         new_keys.append(avatar_key)
 
+        cfg = get_config()
         async with pool.acquire() as conn:
             async with conn.transaction():
                 old_avatar = await conn.fetchval(
@@ -1000,25 +1048,80 @@ async def _commit_enroll_samples(
                 )
                 if old_avatar:
                     old_keys.append(old_avatar)
-                old_embs = await conn.fetch(
-                    "SELECT s3_key FROM face_embeddings WHERE employee_id = $1;", employee_id
-                )
-                old_keys.extend(r["s3_key"] for r in old_embs if r["s3_key"])
+                for emb_tbl in ("face_embeddings", "protected_face_embeddings"):
+                    old_embs = await conn.fetch(
+                        f"SELECT s3_key FROM {emb_tbl} WHERE employee_id = $1;", employee_id
+                    )
+                    old_keys.extend(r["s3_key"] for r in old_embs if r["s3_key"])
 
                 await conn.execute("DELETE FROM face_embeddings WHERE employee_id = $1;", employee_id)
-                for s, key in uploaded_entries:
+                await conn.execute(
+                    "DELETE FROM protected_face_embeddings WHERE employee_id = $1;", employee_id
+                )
+
+                if cfg.polyprotect_enabled:
+                    prev_ver = await conn.fetchval(
+                        "SELECT key_version FROM polyprotect_keys WHERE employee_id = $1;",
+                        employee_id,
+                    )
+                    new_ver = int(prev_ver or 0) + 1
+                    coeffs, exps = generate_user_params(m=cfg.polyprotect_m)
+                    coeffs_enc = encrypt_int_list(coeffs, cfg.polyprotect_master_key)
+                    exps_enc = encrypt_int_list(exps, cfg.polyprotect_master_key)
+
                     await conn.execute(
                         """
-                        INSERT INTO face_embeddings (employee_id, embedding, pose_type, s3_key, yaw_deg, pitch_deg)
-                        VALUES ($1, $2, $3, $4, $5, $6);
+                        INSERT INTO polyprotect_keys (
+                            employee_id, key_version, param_m, param_overlap, coeffs_enc, exps_enc
+                        ) VALUES ($1, $2, $3, $4, $5, $6)
+                        ON CONFLICT (employee_id) DO UPDATE
+                            SET key_version = EXCLUDED.key_version,
+                                param_m = EXCLUDED.param_m,
+                                param_overlap = EXCLUDED.param_overlap,
+                                coeffs_enc = EXCLUDED.coeffs_enc,
+                                exps_enc = EXCLUDED.exps_enc,
+                                updated_at = NOW();
                         """,
                         employee_id,
-                        s.embedding_128.tolist(),
-                        s.pose_type,
-                        key,
-                        s.yaw_deg,
-                        s.pitch_deg,
+                        new_ver,
+                        cfg.polyprotect_m,
+                        cfg.polyprotect_overlap,
+                        coeffs_enc,
+                        exps_enc,
                     )
+                    for s, key in uploaded_entries:
+                        tpl = transform_embedding(
+                            s.embedding_128, coeffs, exps, overlap=cfg.polyprotect_overlap
+                        )
+                        await conn.execute(
+                            """
+                            INSERT INTO protected_face_embeddings (
+                                employee_id, key_version, template, pose_type, s3_key, yaw_deg, pitch_deg
+                            ) VALUES ($1, $2, $3, $4, $5, $6, $7);
+                            """,
+                            employee_id,
+                            new_ver,
+                            tpl.tolist(),
+                            s.pose_type,
+                            key,
+                            s.yaw_deg,
+                            s.pitch_deg,
+                        )
+                else:
+                    for s, key in uploaded_entries:
+                        await conn.execute(
+                            """
+                            INSERT INTO face_embeddings (employee_id, embedding, pose_type, s3_key, yaw_deg, pitch_deg)
+                            VALUES ($1, $2, $3, $4, $5, $6);
+                            """,
+                            employee_id,
+                            s.embedding_128.tolist(),
+                            s.pose_type,
+                            key,
+                            s.yaw_deg,
+                            s.pitch_deg,
+                        )
+
                 await conn.execute(
                     """
                     UPDATE employees
@@ -1526,6 +1629,8 @@ async def create_manual_attendance(
     request: Request,
     admin_user: str = Depends(require_admin),
 ):
+    if not body.manual_note or not body.manual_note.strip():
+        raise HTTPException(status_code=400, detail="manual_note bắt buộc phải có nội dung")
     pool: asyncpg.Pool = request.app.state.db_pool
     ts = body.scanned_at
     if ts.tzinfo is None:
@@ -1554,7 +1659,6 @@ async def create_manual_attendance(
         )
     return _serialize_row(dict(row))
 
-
 @router.patch("/attendance/logs/{log_id}/validity")
 async def update_log_validity(
     log_id: uuid.UUID,
@@ -1564,6 +1668,45 @@ async def update_log_validity(
 ):
     pool: asyncpg.Pool = request.app.state.db_pool
     async with pool.acquire() as conn:
+        target = await conn.fetchrow("SELECT * FROM attendance_logs WHERE id = $1;", log_id)
+        if target is None:
+            raise HTTPException(status_code=404, detail="Không tìm thấy bản ghi chấm công")
+
+        # Chặn hủy Check-in nếu trong cùng ngày vẫn còn lượt Check-out hợp lệ
+        if target["is_valid"] and not body.is_valid and target["event_type"] != "CHECK_OUT":
+            same_day_valid = await conn.fetch(
+                """
+                SELECT id, event_type, scanned_at
+                FROM attendance_logs
+                WHERE employee_id = $1
+                  AND work_date = $2
+                  AND is_valid = TRUE
+                ORDER BY scanned_at ASC, id ASC;
+                """,
+                target["employee_id"],
+                target["work_date"],
+            )
+            has_blocking_checkout = False
+            if target["event_type"] == "CHECK_IN":
+                has_blocking_checkout = any(
+                    r["id"] != target["id"]
+                    and (
+                        r["event_type"] == "CHECK_OUT"
+                        or (r["event_type"] == "AUTO" and r["scanned_at"] > target["scanned_at"])
+                    )
+                    for r in same_day_valid
+                )
+            else:
+                # event_type == 'AUTO': lần lẻ (index 0, 2, ...) là Check-in -> không được hủy nếu còn lượt sau nó
+                idx = next((i for i, r in enumerate(same_day_valid) if r["id"] == target["id"]), -1)
+                has_blocking_checkout = idx >= 0 and (idx % 2 == 0) and (idx < len(same_day_valid) - 1)
+
+            if has_blocking_checkout:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Không thể hủy Check-in khi vẫn còn lượt Check-out hợp lệ trong ngày. Vui lòng hủy Check-out trước.",
+                )
+
         row = await conn.fetchrow(
             """
             UPDATE attendance_logs
@@ -1578,8 +1721,16 @@ async def update_log_validity(
             admin_user,
             body.manual_note,
         )
-    if row is None:
-        raise HTTPException(status_code=404, detail="Không tìm thấy bản ghi chấm công")
+
+    await request.app.state.ws_manager.broadcast_dashboard(
+        "ATTENDANCE_UPDATED",
+        {
+            "attendance_id": str(row["id"]),
+            "employee_id": str(row["employee_id"]),
+            "work_date": row["work_date"].isoformat(),
+            "is_valid": bool(row["is_valid"]),
+        },
+    )
     return _serialize_row(dict(row))
 
 
@@ -1736,7 +1887,7 @@ async def review_violation(
                     )
 
             elif vtype == "MISSING_CHECKOUT":
-                if action == "MANUAL_OVERRIDE":
+                if action in ("MANUAL_OVERRIDE", "ADD_CHECKOUT"):
                     if not body.checkout_time:
                         raise HTTPException(status_code=400, detail="Thiếu checkout_time cho MANUAL_OVERRIDE")
                     raw_t = body.checkout_time.strip()
@@ -1768,6 +1919,8 @@ async def review_violation(
                     new_status = "RESOLVED"
                 elif action == "CONFIRM_VIOLATION":
                     new_status = "CONFIRMED_VIOLATION"
+                elif action == "RESOLVED":
+                    new_status = "RESOLVED"
                 else:
                     raise HTTPException(
                         status_code=400,
@@ -1777,13 +1930,13 @@ async def review_violation(
             elif vtype in ("ACTIVE_LIVENESS_FAILED", "UNKNOWN_FACE", "CAMERA_OFFLINE"):
                 if action == "RESOLVED":
                     new_status = "RESOLVED"
+                elif action == "CONFIRM_VIOLATION" and vtype in ("ACTIVE_LIVENESS_FAILED", "UNKNOWN_FACE"):
+                    new_status = "CONFIRMED_VIOLATION"
                 else:
                     raise HTTPException(
                         status_code=400,
                         detail=f"Vi phạm {vtype} chỉ chấp nhận hành động 'RESOLVED'",
                     )
-            else:
-                raise HTTPException(status_code=400, detail=f"Loại vi phạm không hỗ trợ: {vtype}")
 
             updated = await conn.fetchrow(
                 """

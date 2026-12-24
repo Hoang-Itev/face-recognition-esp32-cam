@@ -44,7 +44,7 @@ class OpticalSoundEngine {
       this.ctx = new AC();
     }
     if (this.ctx.state === "suspended") {
-      this.ctx.resume().catch(() => {});
+      this.ctx.resume().catch(() => { });
     }
     return this.ctx;
   }
@@ -627,7 +627,14 @@ export function AuthImage({
     );
   }
 
-  return <img src={resolved} alt={alt} className={`object-cover ${className}`} />;
+  return (
+    <img
+      src={resolved}
+      alt={alt}
+      onError={() => setFailed(true)}
+      className={`object-cover ${className}`}
+    />
+  );
 }
 
 /** 10. RelativeTime với tooltip thời gian tuyệt đối (+07) */
@@ -738,7 +745,7 @@ interface ToastContextValue {
   push: (kind: ToastKind, title: string, description?: string) => void;
 }
 
-const ToastContext = createContext<ToastContextValue>({ push: () => {} });
+const ToastContext = createContext<ToastContextValue>({ push: () => { } });
 
 export function useToast() {
   return useContext(ToastContext);
@@ -776,7 +783,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
     info: <Info className="h-4 w-4 text-info shrink-0" />,
   };
 
-    const toastValue = useMemo(() => ({ push }), [push]);
+  const toastValue = useMemo(() => ({ push }), [push]);
 
   return (
     <ToastContext.Provider value={toastValue}>
@@ -862,8 +869,8 @@ export function ConfirmProvider({ children }: { children: React.ReactNode }) {
   }, [state, close]);
 
   const confirmValue = useMemo(() => ({ confirm }), [confirm]);
-  return (
-    <ConfirmContext.Provider value={{ confirm }}>
+return (
+  <ConfirmContext.Provider value={confirmValue}>
       {children}
       {state && (
         <div
@@ -886,11 +893,10 @@ export function ConfirmProvider({ children }: { children: React.ReactNode }) {
               <button
                 type="button"
                 onClick={() => close(true)}
-                className={`inline-flex items-center justify-center rounded-sm px-4 py-2 text-[13px] font-semibold text-paper-50 transition-colors ${
-                  state.destructive
+                className={`inline-flex items-center justify-center rounded-sm px-4 py-2 text-[13px] font-semibold text-paper-50 transition-colors ${state.destructive
                     ? "bg-danger hover:bg-danger/90"
                     : "bg-accent hover:bg-accent-hi"
-                }`}
+                  }`}
               >
                 {state.confirmLabel || "Xác nhận"}
               </button>
@@ -1054,9 +1060,8 @@ export function CommandPalette({
                 type="button"
                 onClick={item.onSelect}
                 onMouseEnter={() => setActiveIdx(idx)}
-                className={`flex w-full items-center justify-between px-4 py-2.5 text-left transition-colors ${
-                  idx === activeIdx ? "bg-paper-100 border-l-[3px] border-l-accent pl-[13px]" : ""
-                }`}
+                className={`flex w-full items-center justify-between px-4 py-2.5 text-left transition-colors ${idx === activeIdx ? "bg-paper-100 border-l-[3px] border-l-accent pl-[13px]" : ""
+                  }`}
               >
                 <div className="min-w-0">
                   <p className="truncate text-[13px] font-medium text-graphite">{item.title}</p>

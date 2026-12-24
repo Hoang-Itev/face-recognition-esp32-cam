@@ -12,7 +12,24 @@
 
 #ifdef USE_CLOUD_TLS
   #include <WiFiClientSecure.h>
+  #include <time.h>
   WiFiClientSecure mqttNetClient;
+  static bool g_ntpStarted = false;
+  static bool g_timeSynced = false;
+
+  static void ensureTimeSynced() {
+    if (g_timeSynced || WiFi.status() != WL_CONNECTED) return;
+    if (!g_ntpStarted) {
+      configTime(7 * 3600, 0, "pool.ntp.org", "time.google.com");
+      g_ntpStarted = true;
+      LOGLN("[NTP] Dang dong bo thoi gian cho TLS...");
+    }
+    time_t now = time(nullptr);
+    if (now > 1700000000) {
+      g_timeSynced = true;
+      LOGF("[NTP] Dong bo thanh cong (epoch=%ld)\n", (long)now);
+    }
+  }
 #else
   WiFiClient mqttNetClient;
 #endif
@@ -314,7 +331,7 @@ static void startWebSocket() {
   wsPath += DEVICE_TOKEN;
 
 #ifdef USE_CLOUD_TLS
-  g_ws.beginSslWithCA(SERVER_HOST, SERVER_PORT, wsPath.c_str(), AWS_ROOT_CA);
+  g_ws.beginSslWithCA(SERVER_HOST, SERVER_PORT, wsPath.c_str(), WEB_ROOT_CA);
 #else
   g_ws.begin(SERVER_HOST, SERVER_PORT, wsPath.c_str());
 #endif
@@ -458,8 +475,9 @@ static void executeSnapshotUpload(const String& cmdId) {
   String url;
 #ifdef USE_CLOUD_TLS
   WiFiClientSecure httpClient;
-  httpClient.setCACert(AWS_ROOT_CA);
-  url = String("https://") + SERVER_HOST + ":" + String(SERVER_PORT) +
+  httpClient.setCACert(WEB_ROOT_CA);
+  String portPart = (SERVER_PORT == 443) ? "" : (String(":") + String(SERVER_PORT));
+  url = String("https://") + SERVER_HOST + portPart +
         "/api/v1/devices/" + DEVICE_ID + "/snapshot";
 #else
   WiFiClient httpClient;
@@ -555,6 +573,10 @@ static void ensureMqttConnected() {
   if (WiFi.status() != WL_CONNECTED) return;
   if (g_mqtt.connected()) return;
 
+  #ifdef USE_CLOUD_TLS
+    if (!g_timeSynced) return;
+  #endif
+
   unsigned long now = millis();
   if (now - g_lastMqttRetryMs < MQTT_RETRY_MS) return;
   g_lastMqttRetryMs = now;
@@ -642,6 +664,9 @@ void setup() {
 
 void loop() {
   ensureWifiConnected();
+  #ifdef USE_CLOUD_TLS
+    ensureTimeSynced();
+  #endif
   ensureMqttConnected();
 
   if (g_mqtt.connected()) {

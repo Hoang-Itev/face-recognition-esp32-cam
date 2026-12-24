@@ -97,6 +97,12 @@ class AppConfig:
     telegram_bot_token: str
     telegram_chat_id: str
     ses_sender_email: str
+    
+    # PolyProtect (IEEE TIFS 2022)
+    polyprotect_enabled: bool
+    polyprotect_master_key: str
+    polyprotect_m: int
+    polyprotect_overlap: int
 
 
 def get_config() -> AppConfig:
@@ -133,4 +139,12 @@ def get_config() -> AppConfig:
         telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", ""),
         telegram_chat_id=os.getenv("TELEGRAM_CHAT_ID", ""),
         ses_sender_email=os.getenv("SES_SENDER_EMAIL", ""),
+        
+        polyprotect_enabled=os.getenv("POLYPROTECT_ENABLED", "false").strip().lower() in ("1", "true", "yes"),
+        polyprotect_master_key=os.getenv(
+            "POLYPROTECT_MASTER_KEY",
+            os.getenv("JWT_SECRET", "dev-polyprotect-master-key-change-me"),
+        ),
+        polyprotect_m=int(os.getenv("POLYPROTECT_M", "5")),
+        polyprotect_overlap=int(os.getenv("POLYPROTECT_OVERLAP", "2")),
     )

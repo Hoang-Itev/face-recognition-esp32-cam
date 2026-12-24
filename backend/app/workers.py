@@ -1,8 +1,9 @@
 """
 2 worker nền độc lập khỏi tiến trình FastAPI WebSocket:
-  - worker_spoof: quét attendance_logs PENDING (Local) / SQS (AWS), chạy MiniFASNetV2
-    theo 3 vùng điểm (REAL / NEED_REVIEW / SPOOF_DETECTED), retry tối đa 3 lần,
-    bắn Telegram & gọi POST /internal/events đẩy SPOOF_UPDATED lên Dashboard.
+  - worker_spoof: quét attendance_logs PENDING (Local) hoặc SQS Long Polling 20s (AWS),
+    chạy MiniFASNetV2 theo 3 vùng điểm (REAL / NEED_REVIEW / SPOOF_DETECTED), retry tối đa
+    3 lần, bắn Telegram, gọi POST /internal/events đẩy SPOOF_UPDATED lên Dashboard và đo
+    T_async_spoof = T_sqs_wait + T_s3_dl + T_minifas + T_db_update.
   - worker_scheduler: job 23:55 quét MISSING_CHECKOUT (idempotent) & job 23:59 gửi
     email báo cáo cuối ngày (gửi cả ngày trống 0 lượt chấm).
 
@@ -14,13 +15,18 @@ Chạy CLI:
 from __future__ import annotations
 
 import asyncio
+import csv
 import html
 import inspect
+import json
 import logging
+import os
 import signal
 import sys
 import time
+import uuid
 from datetime import date, datetime
+from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 import asyncpg
@@ -28,7 +34,9 @@ import cv2
 import httpx
 import numpy as np
 
-from app.cloud import get_notifier, get_storage
+from datetime import date, datetime, timedelta  # thêm timedelta ở đầu file
+
+from app.cloud import get_notifier, get_queue, get_storage
 from app.config import VN_TZ, get_config
 from app.db import (
     close_db_pool,
@@ -43,6 +51,38 @@ logger = logging.getLogger(__name__)
 
 EventPublisher = Callable[[str, dict[str, Any]], Awaitable[Any] | Any]
 MAX_SPOOF_RETRIES = 3
+
+_SPOOF_METRIC_BUFFER: list[dict[str, Any]] = []
+_SPOOF_METRIC_FLUSH_SIZE = max(1, int(os.getenv("SPOOF_METRICS_FLUSH_SIZE", "1")))
+
+
+def _flush_spoof_metrics(force: bool = False) -> None:
+    csv_path = os.getenv("SPOOF_METRICS_CSV", "").strip()
+    if not csv_path or not _SPOOF_METRIC_BUFFER:
+        return
+    if not force and len(_SPOOF_METRIC_BUFFER) < _SPOOF_METRIC_FLUSH_SIZE:
+        return
+    path = Path(csv_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_header = not path.exists() or path.stat().st_size == 0
+    fieldnames = [
+        "timestamp_iso",
+        "attendance_id",
+        "queue_backend",
+        "spoof_status",
+        "spoof_score",
+        "t_sqs_wait_ms",
+        "t_s3_dl_ms",
+        "t_minifas_ms",
+        "t_db_update_ms",
+        "t_async_spoof_ms",
+    ]
+    with path.open("a", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        if write_header:
+            writer.writeheader()
+        writer.writerows(_SPOOF_METRIC_BUFFER)
+    _SPOOF_METRIC_BUFFER.clear()
 
 
 async def _emit_event(
@@ -102,6 +142,227 @@ def _decode_jpeg(raw_bytes: bytes) -> np.ndarray:
     return img
 
 
+async def _process_single_spoof_row(
+    pool: asyncpg.Pool,
+    storage: Any,
+    spoof_model: Any,
+    notify_client: Any,
+    event_publisher: EventPublisher | None,
+    row: Any,
+    *,
+    real_th: float,
+    fake_th: float,
+    tg_spoof_enabled: bool,
+    t_sqs_wait_ms: float | None = None,
+    queue_backend: str = "local",
+) -> bool:
+    """
+    Xử lý 1 dòng attendance_logs PENDING.
+    Trả về True nếu đã chốt trạng thái cuối (có thể xóa khỏi SQS),
+    False nếu lỗi tạm thời và cần thử lại (chưa vượt MAX_SPOOF_RETRIES).
+    """
+    log_id = row["id"]
+    t_row_start = time.perf_counter()
+    try:
+        s3_key = row["s3_key"]
+        if not s3_key:
+            raise FileNotFoundError(f"attendance_log {log_id} không có s3_key")
+
+        t_dl0 = time.perf_counter()
+        raw_bytes = await asyncio.to_thread(storage.get_bytes, s3_key)
+        t_s3_dl_ms = (time.perf_counter() - t_dl0) * 1000.0
+        if not raw_bytes:
+            raise FileNotFoundError(f"Không tìm thấy ảnh trên Storage: {s3_key}")
+
+        t_ai0 = time.perf_counter()
+        img_bgr = await asyncio.to_thread(_decode_jpeg, raw_bytes)
+        score = float(await asyncio.to_thread(spoof_model.infer, img_bgr))
+        t_minifas_ms = (time.perf_counter() - t_ai0) * 1000.0
+
+        if score >= real_th:
+            new_status = "REAL"
+            new_valid = True
+            vio_type = None
+            severity = "LOW"
+        elif score >= fake_th:
+            new_status = "NEED_REVIEW"
+            new_valid = True
+            vio_type = "NEED_REVIEW"
+            severity = "MEDIUM"
+        else:
+            new_status = "SPOOF_DETECTED"
+            new_valid = False
+            vio_type = "SPOOF_ATTEMPT"
+            severity = "HIGH"
+
+        t_db0 = time.perf_counter()
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """
+                UPDATE attendance_logs
+                SET spoof_status = $2,
+                    spoof_score = $3,
+                    is_valid = $4,
+                    spoof_checked_at = NOW()
+                WHERE id = $1;
+                """,
+                log_id,
+                new_status,
+                score,
+                new_valid,
+            )
+        t_db_update_ms = (time.perf_counter() - t_db0) * 1000.0
+        t_worker_ms = (time.perf_counter() - t_row_start) * 1000.0
+        wait_ms = float(t_sqs_wait_ms) if t_sqs_wait_ms is not None else 0.0
+        t_async_spoof_ms = wait_ms + t_s3_dl_ms + t_minifas_ms + t_db_update_ms
+
+        _SPOOF_METRIC_BUFFER.append(
+            {
+                "timestamp_iso": datetime.now(VN_TZ).isoformat(),
+                "attendance_id": str(log_id),
+                "queue_backend": queue_backend,
+                "spoof_status": new_status,
+                "spoof_score": round(score, 4),
+                "t_sqs_wait_ms": round(wait_ms, 2),
+                "t_s3_dl_ms": round(t_s3_dl_ms, 2),
+                "t_minifas_ms": round(t_minifas_ms, 2),
+                "t_db_update_ms": round(t_db_update_ms, 2),
+                "t_async_spoof_ms": round(t_async_spoof_ms, 2),
+            }
+        )
+        _flush_spoof_metrics()
+
+        vio_id = None
+        if vio_type is not None:
+            notified = False
+            if vio_type == "SPOOF_ATTEMPT" and tg_spoof_enabled:
+                local_ts = row["scanned_at"].astimezone(VN_TZ).strftime("%H:%M:%S %d/%m/%Y")
+                msg = (
+                    f"Cảnh báo giả mạo (SPOOF_ATTEMPT)\n"
+                    f"Nhân viên: {row['full_name']} ({row['employee_code']})\n"
+                    f"Camera: {row['device_code'] or 'N/A'}\n"
+                    f"real_score: {score:.3f} (ngưỡng fake < {fake_th})\n"
+                    f"Thời gian: {local_ts}"
+                )
+                notified = await _notify_telegram(notify_client, "SPOOF_ATTEMPT", msg, image_bytes=raw_bytes)
+
+            vio = await create_violation(
+                pool,
+                violation_type=vio_type,
+                severity=severity,
+                employee_id=row["employee_id"],
+                device_uuid=row["device_id"],
+                attendance_log_id=log_id,
+                work_date=row["work_date"],
+                s3_key=s3_key,
+                details={
+                    "spoof_score": round(score, 4),
+                    "match_score": float(row["match_score"]) if row["match_score"] is not None else None,
+                    "real_threshold": real_th,
+                    "fake_threshold": fake_th,
+                    "device_code": row["device_code"],
+                    "duration_ms": round(t_worker_ms, 2),
+                    "t_sqs_wait_ms": round(wait_ms, 2),
+                    "t_s3_dl_ms": round(t_s3_dl_ms, 2),
+                    "t_minifas_ms": round(t_minifas_ms, 2),
+                    "t_db_update_ms": round(t_db_update_ms, 2),
+                    "t_async_spoof_ms": round(t_async_spoof_ms, 2),
+                },
+                notified_telegram=notified,
+            )
+            vio_id = str(vio["id"])
+
+        await _emit_event(
+            event_publisher,
+            "SPOOF_UPDATED",
+            {
+                "attendance_id": str(log_id),
+                "employee_id": str(row["employee_id"]),
+                "spoof_status": new_status,
+                "spoof_score": round(score, 4),
+                "is_valid": new_valid,
+                "violation_id": vio_id,
+                "violation_type": vio_type,
+                "t_async_spoof_ms": round(t_async_spoof_ms, 2),
+            },
+        )
+        if vio_id is not None:
+            await _emit_event(
+                event_publisher,
+                "VIOLATION_CREATED",
+                {"id": vio_id, "type": vio_type, "severity": severity, "employee_id": str(row["employee_id"])},
+            )
+        return True
+
+    except Exception as exc:
+        new_retry = int(row["spoof_retry_count"] or 0) + 1
+        logger.warning("Lỗi hậu kiểm spoof log_id=%s (lần %d/%d): %s", log_id, new_retry, MAX_SPOOF_RETRIES, exc)
+
+        if new_retry >= MAX_SPOOF_RETRIES:
+            async with pool.acquire() as conn:
+                await conn.execute(
+                    """
+                    UPDATE attendance_logs
+                    SET spoof_retry_count = $2,
+                        spoof_status = 'NEED_REVIEW',
+                        spoof_checked_at = NOW()
+                    WHERE id = $1;
+                    """,
+                    log_id,
+                    new_retry,
+                )
+            vio = await create_violation(
+                pool,
+                violation_type="NEED_REVIEW",
+                severity="MEDIUM",
+                employee_id=row["employee_id"],
+                device_uuid=row["device_id"],
+                attendance_log_id=log_id,
+                work_date=row["work_date"],
+                s3_key=row["s3_key"],
+                details={
+                    "reason": "SPOOF_CHECK_MAX_RETRY",
+                    "retry_count": new_retry,
+                    "error": str(exc),
+                },
+                notified_telegram=False,
+            )
+            await _emit_event(
+                event_publisher,
+                "SPOOF_UPDATED",
+                {
+                    "attendance_id": str(log_id),
+                    "employee_id": str(row["employee_id"]),
+                    "spoof_status": "NEED_REVIEW",
+                    "is_valid": True,
+                    "retry_count": new_retry,
+                    "violation_id": str(vio["id"]),
+                    "violation_type": "NEED_REVIEW",
+                },
+            )
+            
+            await _emit_event(
+                event_publisher,
+                "VIOLATION_CREATED",
+                {
+                    "id": str(vio["id"]),
+                    "type": "NEED_REVIEW",
+                    "severity": "MEDIUM",
+                    "employee_id": str(row["employee_id"]),
+                },
+            )
+            
+            return True
+
+        async with pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE attendance_logs SET spoof_retry_count = $2 WHERE id = $1;",
+                log_id,
+                new_retry,
+            )
+        return False
+
+
 async def process_spoof_batch(
     pool: asyncpg.Pool,
     storage: Any,
@@ -111,7 +372,7 @@ async def process_spoof_batch(
     max_batch: int = 10,
 ) -> int:
     """
-    Xử lý tối đa `max_batch` dòng `attendance_logs` đang ở trạng thái `PENDING`.
+    Xử lý tối đa `max_batch` dòng `attendance_logs` đang ở trạng thái `PENDING` (Local DB poll).
     Trả về số dòng đã xử lý trong lô.
     """
     settings = await get_all_settings(pool)
@@ -147,160 +408,127 @@ async def process_spoof_batch(
 
     processed = 0
     for row in rows:
-        log_id = row["id"]
-        t0 = time.perf_counter()
+        await _process_single_spoof_row(
+            pool,
+            storage,
+            spoof_model,
+            notify_client,
+            event_publisher,
+            row,
+            real_th=real_th,
+            fake_th=fake_th,
+            tg_spoof_enabled=tg_spoof_enabled,
+            t_sqs_wait_ms=0.0,
+            queue_backend="local",
+        )
+        processed += 1
+
+    return processed
+
+
+async def process_sqs_batch(
+    pool: asyncpg.Pool,
+    queue: Any,
+    storage: Any,
+    spoof_model: Any,
+    notify_client: Any,
+    event_publisher: EventPublisher | None,
+    max_messages: int = 10,
+    wait_seconds: int = 20,
+) -> int:
+    """
+    Kéo tối đa 10 message từ Amazon SQS (Long Polling 20s), tính T_sqs_wait trên cùng
+    đồng hồ đơn điệu EC2 (hoặc fallback SentTimestamp), chạy MiniFASNetV2 và xóa tin SQS.
+    """
+    messages = await asyncio.to_thread(
+        queue.receive_spoof_jobs,
+        max_messages=max_messages,
+        wait_seconds=wait_seconds,
+    )
+    if not messages:
+        return 0
+
+    t_recv_perf = time.perf_counter()
+    t_recv_wall_ms = time.time() * 1000.0
+
+    settings = await get_all_settings(pool)
+    real_th = float(settings.get("spoof_real_threshold", 0.75))
+    fake_th = float(settings.get("spoof_fake_threshold", 0.45))
+    tg_cfg = settings.get("telegram_alerts") or {}
+    tg_spoof_enabled = bool(tg_cfg.get("enabled", True) and tg_cfg.get("spoof", True))
+
+    processed = 0
+    for msg in messages:
+        receipt_handle = msg.get("receipt_handle", "")
+        body = msg.get("body") or {}
+        att_id_raw = body.get("attendance_id") or body.get("attendance_log_id")
+        if not att_id_raw:
+            logger.warning("SQS message thiếu attendance_id, xóa bỏ: %s", body)
+            await asyncio.to_thread(queue.delete_message, receipt_handle)
+            continue
+
         try:
-            s3_key = row["s3_key"]
-            if not s3_key:
-                raise FileNotFoundError(f"attendance_log {log_id} không có s3_key")
+            att_uuid = uuid.UUID(str(att_id_raw))
+        except ValueError:
+            logger.warning("SQS attendance_id không hợp lệ (%s), xóa bỏ", att_id_raw)
+            await asyncio.to_thread(queue.delete_message, receipt_handle)
+            continue
 
-            raw_bytes = await asyncio.to_thread(storage.get_bytes, s3_key)
-            if not raw_bytes:
-                raise FileNotFoundError(f"Không tìm thấy ảnh trên Storage: {s3_key}")
+        # Tính T_sqs_wait (ưu tiên cùng CLOCK_MONOTONIC trên cùng EC2)
+        t_sqs_wait_ms = 0.0
+        enq_perf = body.get("enqueued_perf_ts")
+        if isinstance(enq_perf, (int, float)):
+            diff_ms = (t_recv_perf - float(enq_perf)) * 1000.0
+            if 0.0 <= diff_ms <= 86_400_000.0:
+                t_sqs_wait_ms = diff_ms
+        if t_sqs_wait_ms == 0.0 and isinstance(body.get("enqueued_wall_ms"), (int, float)):
+            t_sqs_wait_ms = max(0.0, t_recv_wall_ms - float(body["enqueued_wall_ms"]))
+        if t_sqs_wait_ms == 0.0 and msg.get("sent_timestamp_ms"):
+            t_sqs_wait_ms = max(0.0, t_recv_wall_ms - float(msg["sent_timestamp_ms"]))
 
-            img_bgr = await asyncio.to_thread(_decode_jpeg, raw_bytes)
-            score = float(await asyncio.to_thread(spoof_model.infer, img_bgr))
-
-            if score >= real_th:
-                new_status = "REAL"
-                new_valid = True
-                vio_type = None
-                severity = "LOW"
-            elif score >= fake_th:
-                new_status = "NEED_REVIEW"
-                new_valid = True
-                vio_type = "NEED_REVIEW"
-                severity = "MEDIUM"
-            else:
-                new_status = "SPOOF_DETECTED"
-                new_valid = False
-                vio_type = "SPOOF_ATTEMPT"
-                severity = "HIGH"
-
-            async with pool.acquire() as conn:
-                await conn.execute(
-                    """
-                    UPDATE attendance_logs
-                    SET spoof_status = $2,
-                        spoof_score = $3,
-                        is_valid = $4,
-                        spoof_checked_at = NOW()
-                    WHERE id = $1;
-                    """,
-                    log_id,
-                    new_status,
-                    score,
-                    new_valid,
-                )
-
-            vio_id = None
-            if vio_type is not None:
-                notified = False
-                if vio_type == "SPOOF_ATTEMPT" and tg_spoof_enabled:
-                    local_ts = row["scanned_at"].astimezone(VN_TZ).strftime("%H:%M:%S %d/%m/%Y")
-                    msg = (
-                        f"Cảnh báo giả mạo (SPOOF_ATTEMPT)\n"
-                        f"Nhân viên: {row['full_name']} ({row['employee_code']})\n"
-                        f"Camera: {row['device_code'] or 'N/A'}\n"
-                        f"real_score: {score:.3f} (ngưỡng fake < {fake_th})\n"
-                        f"Thời gian: {local_ts}"
-                    )
-                    notified = await _notify_telegram(notify_client, "SPOOF_ATTEMPT", msg, image_bytes=raw_bytes)
-
-                vio = await create_violation(
-                    pool,
-                    violation_type=vio_type,
-                    severity=severity,
-                    employee_id=row["employee_id"],
-                    device_uuid=row["device_id"],
-                    attendance_log_id=log_id,
-                    work_date=row["work_date"],
-                    s3_key=s3_key,
-                    details={
-                        "spoof_score": round(score, 4),
-                        "match_score": float(row["match_score"]) if row["match_score"] is not None else None,
-                        "real_threshold": real_th,
-                        "fake_threshold": fake_th,
-                        "device_code": row["device_code"],
-                        "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-                    },
-                    notified_telegram=notified,
-                )
-                vio_id = str(vio["id"])
-
-            await _emit_event(
-                event_publisher,
-                "SPOOF_UPDATED",
-                {
-                    "attendance_id": str(log_id),
-                    "employee_id": str(row["employee_id"]),
-                    "spoof_status": new_status,
-                    "spoof_score": round(score, 4),
-                    "is_valid": new_valid,
-                    "violation_id": vio_id,
-                    "violation_type": vio_type,
-                },
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT
+                    al.id,
+                    al.employee_id,
+                    al.device_id,
+                    al.s3_key,
+                    al.work_date,
+                    al.scanned_at,
+                    al.match_score,
+                    al.spoof_status,
+                    al.spoof_retry_count,
+                    e.full_name,
+                    e.employee_code,
+                    d.device_id AS device_code
+                FROM attendance_logs al
+                LEFT JOIN employees e ON e.id = al.employee_id
+                LEFT JOIN devices d ON d.id = al.device_id
+                WHERE al.id = $1;
+                """,
+                att_uuid,
             )
-            if vio_id is not None:
-                await _emit_event(
-                    event_publisher,
-                    "VIOLATION_CREATED",
-                    {"id": vio_id, "type": vio_type, "severity": severity, "employee_id": str(row["employee_id"])},
-                )
 
-        except Exception as exc:
-            new_retry = int(row["spoof_retry_count"] or 0) + 1
-            logger.warning("Lỗi hậu kiểm spoof log_id=%s (lần %d/%d): %s", log_id, new_retry, MAX_SPOOF_RETRIES, exc)
+        if row is None or row["spoof_status"] != "PENDING":
+            await asyncio.to_thread(queue.delete_message, receipt_handle)
+            continue
 
-            if new_retry >= MAX_SPOOF_RETRIES:
-                async with pool.acquire() as conn:
-                    await conn.execute(
-                        """
-                        UPDATE attendance_logs
-                        SET spoof_retry_count = $2,
-                            spoof_status = 'NEED_REVIEW',
-                            spoof_checked_at = NOW()
-                        WHERE id = $1;
-                        """,
-                        log_id,
-                        new_retry,
-                    )
-                vio = await create_violation(
-                    pool,
-                    violation_type="NEED_REVIEW",
-                    severity="MEDIUM",
-                    employee_id=row["employee_id"],
-                    device_uuid=row["device_id"],
-                    attendance_log_id=log_id,
-                    work_date=row["work_date"],
-                    s3_key=row["s3_key"],
-                    details={
-                        "reason": "SPOOF_CHECK_MAX_RETRY",
-                        "retry_count": new_retry,
-                        "error": str(exc),
-                    },
-                    notified_telegram=False,
-                )
-                await _emit_event(
-                    event_publisher,
-                    "SPOOF_UPDATED",
-                    {
-                        "attendance_id": str(log_id),
-                        "employee_id": str(row["employee_id"]),
-                        "spoof_status": "NEED_REVIEW",
-                        "is_valid": True,
-                        "retry_count": new_retry,
-                        "violation_id": str(vio["id"]),
-                        "violation_type": "NEED_REVIEW",
-                    },
-                )
-            else:
-                async with pool.acquire() as conn:
-                    await conn.execute(
-                        "UPDATE attendance_logs SET spoof_retry_count = $2 WHERE id = $1;",
-                        log_id,
-                        new_retry,
-                    )
+        done = await _process_single_spoof_row(
+            pool,
+            storage,
+            spoof_model,
+            notify_client,
+            event_publisher,
+            row,
+            real_th=real_th,
+            fake_th=fake_th,
+            tg_spoof_enabled=tg_spoof_enabled,
+            t_sqs_wait_ms=t_sqs_wait_ms,
+            queue_backend="sqs",
+        )
+        if done:
+            await asyncio.to_thread(queue.delete_message, receipt_handle)
         processed += 1
 
     return processed
@@ -341,13 +569,20 @@ async def run_missing_checkout_scan(pool: asyncpg.Pool, work_date: date) -> int:
                 """,
                 row["employee_id"],
                 work_date,
-                __import__("json").dumps(details),
+                json.dumps(details),
             )
             if inserted_id is not None:
                 created += 1
 
     return created
 
+async def run_missing_checkout_catchup(pool: asyncpg.Pool, today: date, lookback_days: int = 7) -> int:
+    """Quét bù MISSING_CHECKOUT cho các ngày trước nếu server tắt lúc 23:55."""
+    total_created = 0
+    for delta in range(1, lookback_days + 1):
+        past_day = today - timedelta(days=delta)
+        total_created += await run_missing_checkout_scan(pool, past_day)
+    return total_created
 
 async def run_daily_email_report(
     pool: asyncpg.Pool,
@@ -443,14 +678,13 @@ async def _post_internal_event(event_type: str, payload: dict[str, Any]) -> None
 
 
 async def _run_spoof_loop() -> None:
-    from pathlib import Path
-
     from app.ai_models import DEFAULT_MINIFASNET_FILE, MiniFASNetV2SpoofModel
 
     cfg = get_config()
     logging.basicConfig(level=cfg.log_level)
     pool = await create_db_pool()
     storage = get_storage()
+    queue = get_queue()
     notify = get_notifier()
     spoof_model = MiniFASNetV2SpoofModel(Path(cfg.weights_dir) / DEFAULT_MINIFASNET_FILE)
     stop_event = asyncio.Event()
@@ -462,14 +696,43 @@ async def _run_spoof_loop() -> None:
         except NotImplementedError:
             pass
 
-    logger.info("worker_spoof đã khởi động (poll local PENDING, batch=10)")
+    use_sqs = cfg.queue_backend == "sqs"
+    logger.info(
+        "worker_spoof đã khởi động (queue_backend=%s, storage=%s)",
+        cfg.queue_backend,
+        cfg.storage_backend,
+    )
     try:
         while not stop_event.is_set():
-            cnt = await process_spoof_batch(
-                pool, storage, spoof_model, notify, _post_internal_event, max_batch=10
-            )
-            await asyncio.sleep(0.5 if cnt > 0 else 2.0)
+            if use_sqs:
+                try:
+                    cnt = await process_sqs_batch(
+                        pool,
+                        queue,
+                        storage,
+                        spoof_model,
+                        notify,
+                        _post_internal_event,
+                        max_messages=10,
+                        wait_seconds=20,
+                    )
+                except Exception as exc:
+                    logger.warning("Lỗi kéo SQS, đợi 3s thử lại: %s", exc)
+                    await asyncio.sleep(3.0)
+                    continue
+                if cnt == 0:
+                    await asyncio.sleep(0.2)
+            else:
+                try:
+                    cnt = await process_spoof_batch(
+                        pool, storage, spoof_model, notify, _post_internal_event, max_batch=10
+                    )
+                    await asyncio.sleep(0.5 if cnt > 0 else 2.0)
+                except Exception as exc:
+                    logger.exception("Lỗi vòng lặp worker_spoof (local), đợi 3s thử lại: %s", exc)
+                    await asyncio.sleep(3.0)
     finally:
+        _flush_spoof_metrics(force=True)
         await close_db_pool(pool)
 
 
@@ -488,26 +751,46 @@ async def _run_scheduler_loop() -> None:
             pass
 
     last_scan_date: date | None = None
+    last_catchup_date: date | None = None
     last_email_date: date | None = None
     logger.info("worker_scheduler đã khởi động (TZ=%s)", cfg.tz)
     try:
         while not stop_event.is_set():
-            now_vn = datetime.now(VN_TZ)
-            today = now_vn.date()
-            hhmm = now_vn.strftime("%H:%M")
+            try:
+                now_vn = datetime.now(VN_TZ)
+                today = now_vn.date()
+                hhmm = now_vn.strftime("%H:%M")
 
-            if hhmm == "23:55" and last_scan_date != today:
-                created = await run_missing_checkout_scan(pool, today)
-                last_scan_date = today
-                logger.info("Job 23:55 MISSING_CHECKOUT ngày %s: tạo mới %d bản ghi", today, created)
+                # Quét bù các ngày cũ ngay khi bật container hoặc khi sang ngày mới
+                if last_catchup_date != today:
+                    catchup_created = await run_missing_checkout_catchup(pool, today, lookback_days=7)
+                    last_catchup_date = today
+                    if catchup_created > 0:
+                        logger.info("Quét bù MISSING_CHECKOUT (7 ngày gần nhất): tạo mới %d bản ghi", catchup_created)
+                        await _post_internal_event(
+                            "VIOLATION_CREATED",
+                            {"type": "MISSING_CHECKOUT", "work_date": today.isoformat(), "created": catchup_created},
+                        )
 
-            settings = await get_all_settings(pool)
-            email_cfg = settings.get("daily_email_report") or {}
-            send_time = str(email_cfg.get("send_time", "23:59")).strip()
-            if hhmm == send_time and last_email_date != today:
-                sent = await run_daily_email_report(pool, notify, today)
-                last_email_date = today
-                logger.info("Job %s Email cuối ngày %s: sent=%s", send_time, today, sent)
+                if hhmm == "23:55" and last_scan_date != today:
+                    created = await run_missing_checkout_scan(pool, today)
+                    last_scan_date = today
+                    logger.info("Job 23:55 MISSING_CHECKOUT ngày %s: tạo mới %d bản ghi", today, created)
+                    if created > 0:
+                        await _post_internal_event(
+                            "VIOLATION_CREATED",
+                            {"type": "MISSING_CHECKOUT", "work_date": today.isoformat(), "created": created},
+                        )
+
+                settings = await get_all_settings(pool)
+                email_cfg = settings.get("daily_email_report") or {}
+                send_time = str(email_cfg.get("send_time", "23:59")).strip()
+                if hhmm == send_time and last_email_date != today:
+                    sent = await run_daily_email_report(pool, notify, today)
+                    last_email_date = today
+                    logger.info("Job %s Email cuối ngày %s: sent=%s", send_time, today, sent)
+            except Exception as exc:
+                logger.exception("Lỗi vòng lặp worker_scheduler, thử lại ở chu kỳ sau: %s", exc)
 
             await asyncio.sleep(20.0)
     finally:

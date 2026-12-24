@@ -1,5 +1,5 @@
 """
-Adapter chuy?n ??i linh ho?t Local <-> AWS Production qua bi?n m?i tr??ng:
+Adapter chuyển đổi linh hoạt Local <-> AWS Production qua biến môi trường:
   - STORAGE_BACKEND: local | s3
   - QUEUE_BACKEND:   local | sqs
   - MQTT_BACKEND:    local | aws_iot
@@ -9,6 +9,7 @@ Adapter chuy?n ??i linh ho?t Local <-> AWS Production qua bi?n m?i tr??ng:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import shutil
@@ -23,6 +24,36 @@ import httpx
 from app.config import get_config
 
 logger = logging.getLogger(__name__)
+
+try:
+    from botocore.exceptions import ClientError as _BotoClientError
+except ImportError:  # pragma: no cover - cho phép chạy test mock trên host chưa cài boto3
+    class _BotoClientError(Exception):
+        response: dict[str, Any] = {}
+
+
+class _SyncOrAsyncBool:
+    """Cho phép gọi đồng bộ (`storage.delete_object(k)`) lẫn `await adapter.delete_object(k)`."""
+
+    def __init__(self, value: bool):
+        self._value = bool(value)
+
+    def __bool__(self) -> bool:
+        return self._value
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _SyncOrAsyncBool):
+            return self._value == other._value
+        return self._value == other
+
+    def __repr__(self) -> str:
+        return repr(self._value)
+
+    def __await__(self):
+        async def _resolve() -> bool:
+            return self._value
+
+        return _resolve().__await__()
 
 
 def _mqtt_topic_matches(pattern: str, topic: str) -> bool:
@@ -44,23 +75,23 @@ def _mqtt_topic_matches(pattern: str, topic: str) -> bool:
 class StorageAdapter(ABC):
     @abstractmethod
     def put_bytes(self, key: str, data: bytes, content_type: str = "image/jpeg") -> str:
-        """L?u bytes theo key v? tr? v? key ?? chu?n h?a."""
+        """Lưu bytes theo key và trả về key đã chuẩn hóa."""
 
     @abstractmethod
     def get_bytes(self, key: str) -> bytes | None:
-        """??c bytes theo key, tr? None n?u kh?ng t?n t?i."""
+        """Đọc bytes theo key, trả None nếu không tồn tại."""
 
     @abstractmethod
-    def delete_object(self, key: str) -> bool:
-        """X?a 1 object, tr? True n?u ?? x?a."""
+    def delete_object(self, key: str) -> Any:
+        """Xóa 1 object, trả True nếu đã xóa."""
 
     @abstractmethod
     def delete_prefix(self, prefix: str) -> int:
-        """X?a to?n b? object b?t ??u b?ng prefix, tr? s? l??ng ?? x?a."""
+        """Xóa toàn bộ object bắt đầu bằng prefix, trả số lượng đã xóa."""
 
     @abstractmethod
-    def get_url(self, key: str, expires_in: int = 3600) -> str:
-        """Tr? URL truy c?p ?nh (local route ho?c S3 presigned URL)."""
+    def get_url(self, key: str, expires_in: int = 300) -> str:
+        """Trả URL truy cập ảnh (local route hoặc S3 presigned URL)."""
 
 
 class LocalStorageAdapter(StorageAdapter):
@@ -72,7 +103,7 @@ class LocalStorageAdapter(StorageAdapter):
         clean_key = key.lstrip("/").replace("\\", "/")
         target = (self.base_dir / clean_key).resolve()
         if self.base_dir != target and self.base_dir not in target.parents:
-            raise ValueError(f"Storage key kh?ng h?p l? (v??t th? m?c g?c): {key}")
+            raise ValueError(f"Storage key không hợp lệ (vượt thư mục gốc): {key}")
         return target
 
     def put_bytes(self, key: str, data: bytes, content_type: str = "image/jpeg") -> str:
@@ -114,20 +145,32 @@ class LocalStorageAdapter(StorageAdapter):
                     removed += 1
         return removed
 
-    def get_url(self, key: str, expires_in: int = 3600) -> str:
+    def get_url(self, key: str, expires_in: int = 300) -> str:
         clean_key = key.lstrip("/").replace("\\", "/")
         return f"/api/v1/media/{clean_key}"
 
 
 class S3StorageAdapter(StorageAdapter):
-    """AWS S3 storage adapter (d?ng boto3 + Presigned URL)."""
+    """AWS S3 storage adapter (dùng boto3 + Presigned URL TTL 300s)."""
 
-    def __init__(self, bucket: str, region: str = "ap-southeast-1", client: Any | None = None):
-        if not bucket:
-            raise ValueError("S3_BUCKET kh?ng ???c ?? tr?ng khi STORAGE_BACKEND=s3")
-        self.bucket = bucket.strip()
-        self.region = region.strip() or "ap-southeast-1"
-        self._client = client
+    def __init__(
+        self,
+        bucket: str = "",
+        region: str = "ap-southeast-1",
+        client: Any | None = None,
+        *,
+        bucket_name: str | None = None,
+        region_name: str | None = None,
+        boto_client: Any | None = None,
+    ):
+        resolved_bucket = (bucket_name if bucket_name is not None else bucket).strip()
+        if not resolved_bucket:
+            raise ValueError("S3_BUCKET không được để trống khi STORAGE_BACKEND=s3")
+        self.bucket = resolved_bucket
+        self.bucket_name = resolved_bucket
+        self.region = (region_name if region_name is not None else region).strip() or "ap-southeast-1"
+        self.region_name = self.region
+        self._client = boto_client if boto_client is not None else client
 
     def _get_client(self) -> Any:
         if self._client is None:
@@ -155,31 +198,30 @@ class S3StorageAdapter(StorageAdapter):
         )
         return clean_key
 
-    def get_bytes(self, key: str) -> bytes | None:
-        from botocore.exceptions import ClientError
+    async def upload_bytes(self, s3_key: str, data: bytes, content_type: str = "image/jpeg") -> str:
+        return await asyncio.to_thread(self.put_bytes, s3_key, data, content_type)
 
+    def get_bytes(self, key: str) -> bytes | None:
         clean_key = self._clean_key(key)
         try:
             resp = self._get_client().get_object(Bucket=self.bucket, Key=clean_key)
             body = resp.get("Body")
             return body.read() if body is not None else None
-        except ClientError as exc:
+        except _BotoClientError as exc:
             err_code = str(exc.response.get("Error", {}).get("Code", ""))
             if err_code in ("NoSuchKey", "404", "NotFound"):
                 return None
             raise
 
-    def delete_object(self, key: str) -> bool:
-        from botocore.exceptions import ClientError
-
+    def delete_object(self, key: str) -> _SyncOrAsyncBool:
         clean_key = self._clean_key(key)
         try:
             self._get_client().delete_object(Bucket=self.bucket, Key=clean_key)
-            return True
-        except ClientError as exc:
+            return _SyncOrAsyncBool(True)
+        except _BotoClientError as exc:
             err_code = str(exc.response.get("Error", {}).get("Code", ""))
             if err_code in ("NoSuchKey", "404", "NotFound"):
-                return False
+                return _SyncOrAsyncBool(False)
             raise
 
     def delete_prefix(self, prefix: str) -> int:
@@ -201,10 +243,10 @@ class S3StorageAdapter(StorageAdapter):
                 errors = resp.get("Errors") or []
                 removed += len(batch) - len(errors)
                 if errors:
-                    logger.warning("S3 delete_prefix g?p %d l?i cho prefix=%s", len(errors), clean_prefix)
+                    logger.warning("S3 delete_prefix gặp %d lỗi cho prefix=%s", len(errors), clean_prefix)
         return removed
 
-    def get_url(self, key: str, expires_in: int = 3600) -> str:
+    def get_url(self, key: str, expires_in: int = 300) -> str:
         clean_key = self._clean_key(key)
         return str(
             self._get_client().generate_presigned_url(
@@ -214,6 +256,9 @@ class S3StorageAdapter(StorageAdapter):
             )
         )
 
+    async def get_presigned_url(self, s3_key: str, expires_in: int = 300) -> str:
+        return await asyncio.to_thread(self.get_url, s3_key, expires_in)
+
 
 # ===========================================================================
 # 2. QUEUE ADAPTER (local | sqs)
@@ -221,26 +266,26 @@ class S3StorageAdapter(StorageAdapter):
 class QueueAdapter(ABC):
     @abstractmethod
     def send_spoof_job(self, payload: dict[str, Any]) -> bool:
-        """??a job h?u ki?m MiniFASNetV2 v?o h?ng ??i."""
+        """Đưa job hậu kiểm MiniFASNetV2 vào hàng đợi."""
 
     @abstractmethod
     def receive_spoof_jobs(self, max_messages: int = 5, wait_seconds: int = 2) -> list[dict[str, Any]]:
-        """Nh?n danh s?ch message (m?i item c? `body` v? `receipt_handle`)."""
+        """Nhận danh sách message (mỗi item có `body` và `receipt_handle`)."""
 
     @abstractmethod
     def delete_message(self, receipt_handle: str) -> None:
-        """X?c nh?n ?? x? l? xong message."""
+        """Xác nhận đã xử lý xong message."""
 
 
 class LocalQueueAdapter(QueueAdapter):
     """
-    ? Local, api & worker_spoof ch?y ? 2 container t?ch bi?t n?n PostgreSQL
-    (`attendance_logs WHERE spoof_status = 'PENDING'`) ??ng vai tr? h?ng ??i b?n v?ng.
-    Adapter n?y tr? no-op th?nh c?ng khi enqueue; worker_spoof s? poll tr?c ti?p DB.
+    Ở Local, api & worker_spoof chạy ở 2 container tách biệt nên PostgreSQL
+    (`attendance_logs WHERE spoof_status = 'PENDING'`) đóng vai trò hàng đợi bền vững.
+    Adapter này trả no-op thành công khi enqueue; worker_spoof sẽ poll trực tiếp DB.
     """
 
     def send_spoof_job(self, payload: dict[str, Any]) -> bool:
-        logger.debug("LocalQueueAdapter: job ?? l?u DB PENDING (%s)", payload.get("attendance_id"))
+        logger.debug("LocalQueueAdapter: job đã lưu DB PENDING (%s)", payload.get("attendance_id"))
         return True
 
     def receive_spoof_jobs(self, max_messages: int = 5, wait_seconds: int = 2) -> list[dict[str, Any]]:
@@ -251,14 +296,23 @@ class LocalQueueAdapter(QueueAdapter):
 
 
 class SQSQueueAdapter(QueueAdapter):
-    """AWS SQS queue adapter cho lu?ng h?u ki?m MiniFASNetV2 b?t ??ng b?."""
+    """AWS SQS queue adapter cho luồng hậu kiểm MiniFASNetV2 bất đồng bộ."""
 
-    def __init__(self, queue_url: str, region: str = "ap-southeast-1", client: Any | None = None):
+    def __init__(
+        self,
+        queue_url: str,
+        region: str = "ap-southeast-1",
+        client: Any | None = None,
+        *,
+        region_name: str | None = None,
+        boto_client: Any | None = None,
+    ):
         if not queue_url:
-            raise ValueError("SQS_QUEUE_URL kh?ng ???c ?? tr?ng khi QUEUE_BACKEND=sqs")
+            raise ValueError("SQS_QUEUE_URL không được để trống khi QUEUE_BACKEND=sqs")
         self.queue_url = queue_url.strip()
-        self.region = region.strip() or "ap-southeast-1"
-        self._client = client
+        self.region = (region_name if region_name is not None else region).strip() or "ap-southeast-1"
+        self.region_name = self.region
+        self._client = boto_client if boto_client is not None else client
 
     def _get_client(self) -> Any:
         if self._client is None:
@@ -277,7 +331,24 @@ class SQSQueueAdapter(QueueAdapter):
             QueueUrl=self.queue_url,
             MessageBody=json.dumps(payload, ensure_ascii=False, default=str),
         )
-        return bool(resp.get("MessageId"))
+        return bool(resp.get("MessageId")) if isinstance(resp, dict) else True
+
+    async def enqueue_spoof_job(
+        self,
+        attendance_id: str,
+        employee_id: str,
+        s3_key: str,
+        device_id: str,
+        enqueued_perf_ts: float,
+    ) -> bool:
+        payload = {
+            "attendance_id": str(attendance_id),
+            "employee_id": str(employee_id),
+            "s3_key": str(s3_key),
+            "device_id": str(device_id),
+            "enqueued_perf_ts": float(enqueued_perf_ts),
+        }
+        return await asyncio.to_thread(self.send_spoof_job, payload)
 
     def receive_spoof_jobs(self, max_messages: int = 5, wait_seconds: int = 2) -> list[dict[str, Any]]:
         n = max(1, min(10, int(max_messages)))
@@ -286,7 +357,6 @@ class SQSQueueAdapter(QueueAdapter):
             QueueUrl=self.queue_url,
             MaxNumberOfMessages=n,
             WaitTimeSeconds=wait,
-            AttributeNames=["SentTimestamp"],
         )
         out: list[dict[str, Any]] = []
         for msg in resp.get("Messages") or []:
@@ -312,6 +382,30 @@ class SQSQueueAdapter(QueueAdapter):
             )
         return out
 
+    async def poll_and_process(
+        self,
+        handler_fn: Callable[[dict[str, Any]], Any],
+        max_messages: int = 10,
+        wait_time_seconds: int = 20,
+    ) -> int:
+        messages = await asyncio.to_thread(
+            self.receive_spoof_jobs,
+            max_messages=max_messages,
+            wait_seconds=wait_time_seconds,
+        )
+        processed = 0
+        for msg in messages:
+            try:
+                res = handler_fn(msg["body"])
+                done = await res if inspect.isawaitable(res) else bool(res)
+            except Exception as exc:
+                logger.exception("Lỗi xử lý SQS message_id=%s: %s", msg.get("message_id"), exc)
+                done = False
+            if done:
+                await asyncio.to_thread(self.delete_message, msg["receipt_handle"])
+            processed += 1
+        return processed
+
     def delete_message(self, receipt_handle: str) -> None:
         if not receipt_handle:
             return
@@ -327,22 +421,22 @@ class SQSQueueAdapter(QueueAdapter):
 class MQTTAdapter(ABC):
     @abstractmethod
     def connect(self) -> None:
-        """M? k?t n?i broker."""
+        """Mở kết nối broker."""
 
     @abstractmethod
     def publish(self, topic: str, payload: dict[str, Any], qos: int = 1, retain: bool = False) -> bool:
-        """G?i JSON payload l?n topic MQTT."""
+        """Gửi JSON payload lên topic MQTT."""
 
     @abstractmethod
     def subscribe(self, topic: str, callback: Callable[[str, dict[str, Any]], None], qos: int = 1) -> None:
-        """??ng k? l?ng nghe topic MQTT."""
+        """Đăng ký lắng nghe topic MQTT."""
 
     @abstractmethod
     def disconnect(self) -> None:
-        """??ng k?t n?i s?ch."""
+        """Đóng kết nối sạch."""
 
     async def send_command(self, device_id: str, action: str, **kwargs: Any) -> str:
-        cmd_id = f"cmd-{uuid.uuid4().hex[:12]}"
+        cmd_id = str(kwargs.pop("cmd_id", None) or f"cmd-{uuid.uuid4().hex[:12]}")
         payload: dict[str, Any] = {"cmd_id": cmd_id, "action": action, **kwargs}
         self.publish(f"devices/{device_id}/command", payload, qos=1)
         return cmd_id
@@ -381,7 +475,7 @@ class LocalMQTTAdapter(MQTTAdapter):
         )
 
         def _on_connect(cl, userdata, flags, reason_code, properties=None):
-            logger.info("LocalMQTTAdapter k?t n?i %s:%s (rc=%s)", self.host, self.port, reason_code)
+            logger.info("LocalMQTTAdapter kết nối %s:%s (rc=%s)", self.host, self.port, reason_code)
             for pattern, _ in self._callbacks:
                 cl.subscribe(pattern, qos=1)
 
@@ -395,7 +489,7 @@ class LocalMQTTAdapter(MQTTAdapter):
                     try:
                         cb(msg.topic, payload)
                     except Exception as exc:
-                        logger.exception("L?i callback MQTT topic=%s: %s", msg.topic, exc)
+                        logger.exception("Lỗi callback MQTT topic=%s: %s", msg.topic, exc)
 
         client.on_connect = _on_connect
         client.on_message = _on_message
@@ -406,7 +500,7 @@ class LocalMQTTAdapter(MQTTAdapter):
 
     def publish(self, topic: str, payload: dict[str, Any], qos: int = 1, retain: bool = False) -> bool:
         if self._client is None:
-            logger.warning("LocalMQTTAdapter ch?a connect, b? qua publish %s", topic)
+            logger.warning("LocalMQTTAdapter chưa connect, bỏ qua publish %s", topic)
             return False
         info = self._client.publish(topic, json.dumps(payload), qos=qos, retain=retain)
         return info.rc == 0
@@ -426,25 +520,45 @@ class LocalMQTTAdapter(MQTTAdapter):
 
 
 class AWSIoTMQTTAdapter(MQTTAdapter):
-    """AWS IoT Core MQTT adapter qua TLS 8883 + ch?ng ch? X.509."""
+    """AWS IoT Core MQTT adapter qua TLS 8883 + chứng chỉ X.509."""
 
     def __init__(
         self,
         endpoint: str,
         client_id: str,
-        root_ca: str,
-        cert: str,
-        private_key: str,
+        root_ca: str = "",
+        cert: str = "",
+        private_key: str = "",
         port: int = 8883,
+        *,
+        root_ca_path: str | None = None,
+        cert_path: str | None = None,
+        private_key_path: str | None = None,
     ):
         self.endpoint = endpoint.strip()
         self.client_id = client_id.strip() or "ec2-backend"
-        self.root_ca = root_ca.strip()
-        self.cert = cert.strip()
-        self.private_key = private_key.strip()
+        self.root_ca = (root_ca_path if root_ca_path is not None else root_ca).strip()
+        self.cert = (cert_path if cert_path is not None else cert).strip()
+        self.private_key = (private_key_path if private_key_path is not None else private_key).strip()
         self.port = int(port)
         self._client: Any = None
         self._callbacks: list[tuple[str, Callable[[str, dict[str, Any]], None]]] = []
+
+    def build_tls_config(self) -> dict[str, Any]:
+        for label, fpath in (
+            ("IOT_ROOT_CA_PATH", self.root_ca),
+            ("IOT_CERT_PATH", self.cert),
+            ("IOT_PRIVATE_KEY_PATH", self.private_key),
+        ):
+            if not fpath or not Path(fpath).is_file():
+                raise FileNotFoundError(f"Không tìm thấy chứng chỉ {label}: {fpath}")
+        return {
+            "endpoint": self.endpoint,
+            "port": self.port,
+            "ca_certs": self.root_ca,
+            "certfile": self.cert,
+            "keyfile": self.private_key,
+        }
 
     def connect(self) -> None:
         import paho.mqtt.client as mqtt
@@ -452,35 +566,29 @@ class AWSIoTMQTTAdapter(MQTTAdapter):
         if self._client is not None:
             return
         if not self.endpoint:
-            raise ValueError("IOT_ENDPOINT kh?ng ???c ?? tr?ng khi MQTT_BACKEND=aws_iot")
-        for label, fpath in (
-            ("IOT_ROOT_CA_PATH", self.root_ca),
-            ("IOT_CERT_PATH", self.cert),
-            ("IOT_PRIVATE_KEY_PATH", self.private_key),
-        ):
-            if not fpath or not Path(fpath).is_file():
-                raise FileNotFoundError(f"Kh?ng t?m th?y ch?ng ch? {label}: {fpath}")
+            raise ValueError("IOT_ENDPOINT không được để trống khi MQTT_BACKEND=aws_iot")
+        tls_cfg = self.build_tls_config()
 
         client = mqtt.Client(
             callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
             client_id=self.client_id,
         )
         client.tls_set(
-            ca_certs=self.root_ca,
-            certfile=self.cert,
-            keyfile=self.private_key,
+            ca_certs=tls_cfg["ca_certs"],
+            certfile=tls_cfg["certfile"],
+            keyfile=tls_cfg["keyfile"],
             cert_reqs=ssl.CERT_REQUIRED,
             tls_version=ssl.PROTOCOL_TLS_CLIENT,
         )
         client.tls_insecure_set(False)
 
         def _on_connect(cl, userdata, flags, reason_code, properties=None):
-            logger.info("AWSIoTMQTTAdapter k?t n?i %s:%s (rc=%s)", self.endpoint, self.port, reason_code)
+            logger.info("AWSIoTMQTTAdapter kết nối %s:%s (rc=%s)", self.endpoint, self.port, reason_code)
             for pattern, _ in self._callbacks:
                 cl.subscribe(pattern, qos=1)
 
         def _on_disconnect(cl, userdata, disconnect_flags, reason_code, properties=None):
-            logger.warning("AWSIoTMQTTAdapter ng?t k?t n?i (rc=%s)", reason_code)
+            logger.warning("AWSIoTMQTTAdapter ngắt kết nối (rc=%s)", reason_code)
 
         def _on_message(cl, userdata, msg):
             try:
@@ -492,7 +600,7 @@ class AWSIoTMQTTAdapter(MQTTAdapter):
                     try:
                         cb(msg.topic, payload)
                     except Exception as exc:
-                        logger.exception("L?i callback AWS IoT MQTT topic=%s: %s", msg.topic, exc)
+                        logger.exception("Lỗi callback AWS IoT MQTT topic=%s: %s", msg.topic, exc)
 
         client.on_connect = _on_connect
         client.on_disconnect = _on_disconnect
@@ -504,9 +612,9 @@ class AWSIoTMQTTAdapter(MQTTAdapter):
 
     def publish(self, topic: str, payload: dict[str, Any], qos: int = 1, retain: bool = False) -> bool:
         if self._client is None:
-            logger.warning("AWSIoTMQTTAdapter ch?a connect, b? qua publish %s", topic)
+            logger.warning("AWSIoTMQTTAdapter chưa connect, bỏ qua publish %s", topic)
             return False
-        # AWS IoT Core h? tr? QoS 0 & 1 (kh?ng h? tr? QoS 2)
+        # AWS IoT Core hỗ trợ QoS 0 & 1 (không hỗ trợ QoS 2)
         safe_qos = 1 if int(qos) >= 1 else 0
         info = self._client.publish(
             topic,
@@ -537,7 +645,7 @@ class AWSIoTMQTTAdapter(MQTTAdapter):
 class NotifierAdapter(ABC):
     @abstractmethod
     async def send_alert(self, title: str, message: str, image_bytes: bytes | None = None) -> bool:
-        """G?i c?nh b?o t?c th?i (Telegram / Console)."""
+        """Gửi cảnh báo tức thời (Telegram / Console)."""
 
     @abstractmethod
     async def send_email(
@@ -547,7 +655,7 @@ class NotifierAdapter(ABC):
         body_html: str,
         body_text: str = "",
     ) -> bool:
-        """G?i email b?o c?o cu?i ng?y (Amazon SES / Console)."""
+        """Gửi email báo cáo cuối ngày (Amazon SES / Console)."""
 
     async def send_telegram(
         self,
@@ -576,20 +684,25 @@ class ConsoleNotifier(NotifierAdapter):
 
 
 class TelegramSESNotifier(NotifierAdapter):
-    """G?i c?nh b?o t?c th?i qua Telegram Bot API v? b?o c?o cu?i ng?y qua Amazon SES."""
+    """Gửi cảnh báo tức thời qua Telegram Bot API và báo cáo cuối ngày qua Amazon SES."""
 
     def __init__(
         self,
         bot_token: str,
         chat_id: str,
-        sender_email: str,
+        sender_email: str = "",
         region: str = "ap-southeast-1",
         ses_client: Any | None = None,
+        *,
+        ses_sender: str | None = None,
+        region_name: str | None = None,
     ):
         self.bot_token = bot_token.strip()
         self.chat_id = str(chat_id).strip()
-        self.sender_email = sender_email.strip()
-        self.region = region.strip() or "ap-southeast-1"
+        self.sender_email = (ses_sender if ses_sender is not None else sender_email).strip()
+        self.ses_sender = self.sender_email
+        self.region = (region_name if region_name is not None else region).strip() or "ap-southeast-1"
+        self.region_name = self.region
         self._ses_client = ses_client
 
     def _get_ses_client(self) -> Any:
@@ -606,7 +719,7 @@ class TelegramSESNotifier(NotifierAdapter):
 
     async def send_alert(self, title: str, message: str, image_bytes: bytes | None = None) -> bool:
         if not self.bot_token or not self.chat_id:
-            logger.warning("Thi?u TELEGRAM_BOT_TOKEN ho?c TELEGRAM_CHAT_ID, b? qua g?i Telegram (%s)", title)
+            logger.warning("Thiếu TELEGRAM_BOT_TOKEN hoặc TELEGRAM_CHAT_ID, bỏ qua gửi Telegram (%s)", title)
             return False
 
         clean_title = (title or "").strip()
@@ -628,15 +741,15 @@ class TelegramSESNotifier(NotifierAdapter):
                         json={"chat_id": self.chat_id, "text": full_text[:4096]},
                     )
             if resp.status_code != 200:
-                logger.warning("Telegram API l?i HTTP %s: %s", resp.status_code, resp.text[:300])
+                logger.warning("Telegram API lỗi HTTP %s: %s", resp.status_code, resp.text[:300])
                 return False
             data = resp.json()
             if not data.get("ok", False):
-                logger.warning("Telegram API tr? ok=false: %s", data)
+                logger.warning("Telegram API trả ok=false: %s", data)
                 return False
             return True
         except Exception as exc:
-            logger.warning("Kh?ng g?i ???c c?nh b?o Telegram (%s): %s", title, exc)
+            logger.warning("Không gửi được cảnh báo Telegram (%s): %s", title, exc)
             return False
 
     async def send_email(
@@ -648,7 +761,7 @@ class TelegramSESNotifier(NotifierAdapter):
     ) -> bool:
         clean_recipients = [str(r).strip() for r in (recipients or []) if str(r).strip()]
         if not self.sender_email or not clean_recipients:
-            logger.warning("Thi?u SES_SENDER_EMAIL ho?c recipients, b? qua g?i email")
+            logger.warning("Thiếu SES_SENDER_EMAIL hoặc recipients, bỏ qua gửi email")
             return False
 
         def _send_sync() -> bool:
@@ -668,8 +781,11 @@ class TelegramSESNotifier(NotifierAdapter):
         try:
             return await asyncio.to_thread(_send_sync)
         except Exception as exc:
-            logger.warning("Kh?ng g?i ???c email Amazon SES: %s", exc)
+            logger.warning("Không gửi được email Amazon SES: %s", exc)
             return False
+
+
+TelegramSESNotifyAdapter = TelegramSESNotifier
 
 
 # ===========================================================================

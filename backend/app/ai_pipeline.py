@@ -120,6 +120,26 @@ def _bbox_min_side(bbox: tuple[int, int, int, int]) -> int:
     return min(max(0, bbox[2] - bbox[0]), max(0, bbox[3] - bbox[1]))
 
 
+def _crop_face_clean(
+    frame_bgr: np.ndarray,
+    bbox: tuple[int, int, int, int],
+    scale: float = 1.8,
+) -> np.ndarray:
+    """Cắt ảnh khuôn mặt gọn trong khung hình, không kéo sọc viền."""
+    h, w = frame_bgr.shape[:2]
+    x1, y1, x2, y2 = bbox
+    bw = max(1, x2 - x1)
+    bh = max(1, y2 - y1)
+    cx = (x1 + x2) / 2.0
+    cy = (y1 + y2) / 2.0
+    nx1 = max(0, int(round(cx - (bw * scale) / 2.0)))
+    ny1 = max(0, int(round(cy - (bh * scale) / 2.0)))
+    nx2 = min(w, int(round(cx + (bw * scale) / 2.0)))
+    ny2 = min(h, int(round(cy + (bh * scale) / 2.0)))
+    if nx2 <= nx1 or ny2 <= ny1:
+        return frame_bgr.copy()
+    return frame_bgr[ny1:ny2, nx1:nx2].copy()
+
 def _compute_iou(box_a: tuple[int, int, int, int], box_b: tuple[int, int, int, int]) -> float:
     ax1, ay1, ax2, ay2 = box_a
     bx1, by1, bx2, by2 = box_b
@@ -198,6 +218,8 @@ class _FaceTrack:
     roll: float = 0.0
     kps5: list[list[float]] | None = None
     landmarks: list[list[float]] | None = None
+    remaining_sec: float | None = None
+    timeout_sec: float | None = None
 
     @property
     def current_challenge(self) -> str | None:
@@ -279,6 +301,8 @@ class AttendancePipeline:
             "roll": track.roll,
             "kps5": track.kps5,
             "landmarks": track.landmarks,
+            "remaining_sec": track.remaining_sec,
+            "timeout_sec": track.timeout_sec,
         }
 
     def _should_notify_unknown(self, device_id: str, now_ts: float, tg_cfg: dict[str, Any]) -> bool:
@@ -356,7 +380,7 @@ class AttendancePipeline:
                 {
                     "type": "UNKNOWN_FACE",
                     "device_id": device_id,
-                    "crop_27x_bgr": crop_27x,
+                    "crop_27x_bgr": _crop_face_clean(best.frame_bgr, best.bbox) if best is not None else crop_27x,
                     "should_notify_telegram": self._should_notify_unknown(device_id, now_ts, tg_cfg),
                     "details": {
                         "best_score": round(score, 4),
@@ -599,6 +623,8 @@ class AttendancePipeline:
                         tr.challenge_index = 0
                         tr.challenge_started_at = ts
                         tr.challenge_pass_streak = 0
+                        tr.timeout_sec = timeout_sec
+                        tr.remaining_sec = round(timeout_sec, 1)
                         ch = tr.current_challenge
                         tr.arrow_dir = CHALLENGE_ARROW_MAP[ch]
                         tr.instruction = CHALLENGE_TEXT_MAP[ch]
@@ -621,18 +647,22 @@ class AttendancePipeline:
 
                 if completed_action:
                     if tr.challenge_index >= len(tr.challenge_queue):
+                        tr.remaining_sec = None
+                        tr.timeout_sec = None
                         self._run_recognition(tr, device_id, ts, settings, recognitions, violations)
                     else:
                         tr.challenge_started_at = ts
+                        tr.timeout_sec = timeout_sec
+                        tr.remaining_sec = round(timeout_sec, 1)
                         next_ch = tr.current_challenge
                         tr.arrow_dir = CHALLENGE_ARROW_MAP[next_ch]
                         tr.instruction = CHALLENGE_TEXT_MAP[next_ch]
                 elif (ts - tr.challenge_started_at) >= timeout_sec:
                     best = self._best_frontal_sample(tr)
                     crop_27x = (
-                        crop_face_with_scale(best.frame_bgr, best.bbox, scale=2.7)
+                        _crop_face_clean(best.frame_bgr, best.bbox)
                         if best is not None
-                        else crop_face_with_scale(frame_bgr, tr.bbox, scale=2.7)
+                        else _crop_face_clean(frame_bgr, tr.bbox)
                     )
                     violations.append(
                         {
@@ -651,12 +681,17 @@ class AttendancePipeline:
                         }
                     )
                     tr.state = "DONE"
+                    tr.remaining_sec = None
+                    tr.timeout_sec = None
                     tr.kps5 = None
                     tr.landmarks = None
                     tr.instruction = "Hết thời gian thử thách"
                     tr.arrow_dir = "STRAIGHT"
                     tr.frontal_buffer.clear()
                 else:
+                    rem = max(0.0, timeout_sec - (ts - tr.challenge_started_at))
+                    tr.timeout_sec = timeout_sec
+                    tr.remaining_sec = round(rem, 1)
                     tr.arrow_dir = CHALLENGE_ARROW_MAP[ch]
                     tr.instruction = CHALLENGE_TEXT_MAP[ch]
 

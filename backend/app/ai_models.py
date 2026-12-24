@@ -129,24 +129,7 @@ def crop_face_with_scale(
         fallback_h, fallback_w = (out_size[1], out_size[0]) if out_size else (new_h, new_w)
         return np.zeros((fallback_h, fallback_w, 3), dtype=np.uint8)
 
-    patch = frame_bgr[src_y1:src_y2, src_x1:src_x2]
-
-    pad_left = src_x1 - nx1
-    pad_top = src_y1 - ny1
-    pad_right = nx2 - src_x2
-    pad_bottom = ny2 - src_y2
-
-    if pad_left > 0 or pad_top > 0 or pad_right > 0 or pad_bottom > 0:
-        patch = cv2.copyMakeBorder(
-            patch,
-            pad_top,
-            pad_bottom,
-            pad_left,
-            pad_right,
-            borderType=border_mode,
-        )
-    else:
-        patch = patch.copy()
+    patch = frame_bgr[src_y1:src_y2, src_x1:src_x2].copy()
 
     if out_size is not None:
         patch = cv2.resize(patch, out_size, interpolation=cv2.INTER_LINEAR)
@@ -463,7 +446,7 @@ class MobileFaceNetRecogModel:
         self,
         model_path: str | Path,
         mean: float = 127.5,
-        std: float = 128.0,
+        std: float = 127.5,
         bgr_to_rgb: bool = True,
         expected_dim: int = 128,
         providers: list[str] | None = None,

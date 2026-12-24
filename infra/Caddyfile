@@ -1,0 +1,44 @@
+{
+    # Email thông báo gia hạn chứng chỉ Let's Encrypt (tùy chọn trong .env)
+    email {$ACME_EMAIL:admin@example.com}
+}
+
+{$DOMAIN_NAME:localhost} {
+    encode zstd gzip
+
+    header {
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "SAMEORIGIN"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        -Server
+    }
+
+    # Chặn 403 mọi truy cập từ Internet vào internal webhook (chỉ cho mạng nội bộ Docker)
+    # Chặn 403 mọi truy cập từ Internet vào internal webhook (chỉ cho mạng nội bộ Docker)
+    handle /internal/* {
+        respond "Forbidden" 403
+    }
+    handle /internal {
+        respond "Forbidden" 403
+    }
+
+    # Proxy REST API & WebSocket (Caddy v2 tự động hỗ trợ Upgrade WSS)
+    handle /api/* {
+        reverse_proxy api:8000 {
+            flush_interval -1
+        }
+    }
+
+    handle /ws/* {
+        reverse_proxy api:8000 {
+            flush_interval -1
+        }
+    }
+
+    # Phục vụ bản build tĩnh React SPA (frontend/dist) cùng domain -> không cần CORS
+    handle {
+        root * /srv/frontend
+        try_files {path} /index.html
+        file_server
+    }
+}

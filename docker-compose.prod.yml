@@ -1,0 +1,123 @@
+x-awslogs: &default-logging
+  driver: awslogs
+  options:
+    awslogs-region: ${AWS_REGION:-ap-southeast-1}
+    awslogs-group: ${CLOUDWATCH_LOG_GROUP:-/esp32-attendance-iot/prod}
+    awslogs-create-group: "true"
+
+services:
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: attendance_api
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - TZ=Asia/Ho_Chi_Minh
+      - STORAGE_BACKEND=${STORAGE_BACKEND:-s3}
+      - QUEUE_BACKEND=${QUEUE_BACKEND:-sqs}
+      - MQTT_BACKEND=${MQTT_BACKEND:-aws_iot}
+      - NOTIFY_BACKEND=${NOTIFY_BACKEND:-telegram_ses}
+      - INTERNAL_API_URL=http://api:8000
+    volumes:
+      - ./backend/weights:/app/weights:ro
+      - ./infra/certs:/app/certs:ro
+    expose:
+      - "8000"
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips=*"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 25s
+    logging:
+      <<: *default-logging
+      options:
+        awslogs-region: ${AWS_REGION:-ap-southeast-1}
+        awslogs-group: ${CLOUDWATCH_LOG_GROUP:-/esp32-attendance-iot/prod}
+        awslogs-create-group: "true"
+        awslogs-stream: api
+
+  worker_spoof:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: attendance_worker_spoof
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - TZ=Asia/Ho_Chi_Minh
+      - STORAGE_BACKEND=${STORAGE_BACKEND:-s3}
+      - QUEUE_BACKEND=${QUEUE_BACKEND:-sqs}
+      - NOTIFY_BACKEND=${NOTIFY_BACKEND:-telegram_ses}
+      - INTERNAL_API_URL=http://api:8000
+    volumes:
+      - ./backend/weights:/app/weights:ro
+    depends_on:
+      api:
+        condition: service_healthy
+    command: ["python", "-m", "app.workers", "spoof"]
+    logging:
+      <<: *default-logging
+      options:
+        awslogs-region: ${AWS_REGION:-ap-southeast-1}
+        awslogs-group: ${CLOUDWATCH_LOG_GROUP:-/esp32-attendance-iot/prod}
+        awslogs-create-group: "true"
+        awslogs-stream: worker-spoof
+
+  worker_scheduler:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: attendance_worker_scheduler
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - TZ=Asia/Ho_Chi_Minh
+      - NOTIFY_BACKEND=${NOTIFY_BACKEND:-telegram_ses}
+      - INTERNAL_API_URL=http://api:8000
+    depends_on:
+      api:
+        condition: service_healthy
+    command: ["python", "-m", "app.workers", "scheduler"]
+    logging:
+      <<: *default-logging
+      options:
+        awslogs-region: ${AWS_REGION:-ap-southeast-1}
+        awslogs-group: ${CLOUDWATCH_LOG_GROUP:-/esp32-attendance-iot/prod}
+        awslogs-create-group: "true"
+        awslogs-stream: worker-scheduler
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: attendance_caddy
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./infra/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./frontend/dist:/srv/frontend:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      api:
+        condition: service_healthy
+    logging:
+      <<: *default-logging
+      options:
+        awslogs-region: ${AWS_REGION:-ap-southeast-1}
+        awslogs-group: ${CLOUDWATCH_LOG_GROUP:-/esp32-attendance-iot/prod}
+        awslogs-create-group: "true"
+        awslogs-stream: caddy
+
+volumes:
+  caddy_data:
+  caddy_config:

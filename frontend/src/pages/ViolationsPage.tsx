@@ -418,12 +418,13 @@ export default function ViolationsPage({
                         {selected.device_code || "ESP32"}
                       </span>
                     </div>
-                    <div className="aspect-[4/3] bg-[#141311]">
+                    <div className="aspect-[4/3] overflow-hidden bg-[#141311]">
                       <AuthImage
+                        key={`${selected.id}-img`}
                         src={selected.image_url}
                         alt="Ảnh hiện trường"
                         fallbackText="NO IMG"
-                        className="h-full w-full object-contain"
+                        className="h-full w-full"
                       />
                     </div>
                   </div>
@@ -435,12 +436,13 @@ export default function ViolationsPage({
                         {selected.employee_code || "UNKNOWN"}
                       </span>
                     </div>
-                    <div className="aspect-[4/3] bg-paper-200">
+                    <div className="aspect-[4/3] overflow-hidden bg-paper-200">
                       <AuthImage
+                        key={`${selected.id}-avatar`}
                         src={selected.avatar_url}
                         alt="Ảnh hồ sơ nhân viên"
                         fallbackText={selected.full_name || "?"}
-                        className="h-full w-full object-contain"
+                        className="h-full w-full"
                       />
                     </div>
                   </div>

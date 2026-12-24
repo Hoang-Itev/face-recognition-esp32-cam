@@ -139,6 +139,30 @@ export default function AttendancePage({
     });
   }, [logs, camFilter, searchText]);
 
+  const autoScanHintById = useMemo(() => {
+    const groups = new Map<string, AttendanceLog[]>();
+    for (const r of logs) {
+      if (r.event_type !== "AUTO" || !r.is_valid) continue;
+      const key = `${r.employee_code || r.full_name || "unknown"}__${r.work_date}`;
+      const list = groups.get(key) ?? [];
+      list.push(r);
+      groups.set(key, list);
+    }
+
+    const result = new Map<string, { isCheckIn: boolean; order: number }>();
+    groups.forEach((list) => {
+      list.sort(
+        (a, b) => new Date(a.scanned_at).getTime() - new Date(b.scanned_at).getTime()
+      );
+      list.forEach((item, idx) => {
+        const order = idx + 1;
+        result.set(item.id, { isCheckIn: order % 2 === 1, order });
+      });
+    });
+    return result;
+  }, [logs]);
+
+  
   const filteredTimesheets = useMemo(() => {
     const q = searchText.trim().toLowerCase();
     if (!q) return timesheets;
@@ -166,9 +190,57 @@ export default function AttendancePage({
     }
   };
 
+  const hasBlockingCheckout = useCallback(
+    (target: AttendanceLog, ignoreIds: Set<string> = new Set()): boolean => {
+      if (!target.is_valid || target.event_type === "CHECK_OUT") return false;
+      const empKey = target.employee_code || target.full_name || "";
+      const sameDayValid = logs
+        .filter(
+          (l) =>
+            l.is_valid &&
+            !ignoreIds.has(l.id) &&
+            l.work_date === target.work_date &&
+            (l.employee_code || l.full_name || "") === empKey
+        )
+        .sort((a, b) => new Date(a.scanned_at).getTime() - new Date(b.scanned_at).getTime());
+
+      if (target.event_type === "CHECK_IN") {
+        return sameDayValid.some(
+          (l) =>
+            l.id !== target.id &&
+            (l.event_type === "CHECK_OUT" ||
+              (l.event_type === "AUTO" &&
+                new Date(l.scanned_at).getTime() > new Date(target.scanned_at).getTime()))
+        );
+      }
+
+      // Trường hợp AUTO: lần lẻ (0, 2, ...) là Check-in, chỉ được hủy khi không còn lượt hợp lệ nào sau nó
+      const idx = sameDayValid.findIndex((l) => l.id === target.id);
+      return idx >= 0 && idx % 2 === 0 && idx < sameDayValid.length - 1;
+    },
+    [logs]
+  );
+
   const handleBulkValidity = async (isValid: boolean) => {
     const ids = Array.from(selectedIds);
     if (!ids.length) return;
+
+    // Nếu hủy hàng loạt: kiểm tra xem có Check-in nào còn giữ lại Check-out ngoài danh sách chọn không
+    if (!isValid) {
+      const selectedSet = new Set(ids);
+      const blocked = logs.find(
+        (l) => selectedSet.has(l.id) && hasBlockingCheckout(l, selectedSet)
+      );
+      if (blocked) {
+        toast.push(
+          "error",
+          "Không thể hủy Check-in khi còn Check-out",
+          `Vui lòng chọn hủy lượt Check-out ngày ${blocked.work_date} của ${blocked.full_name || blocked.employee_code} trước.`
+        );
+        return;
+      }
+    }
+
     const ok = await confirm({
       title: isValid ? `Khôi phục ${ids.length} lượt chấm công?` : `Hủy hiệu lực ${ids.length} lượt chấm công?`,
       body: isValid
@@ -179,9 +251,18 @@ export default function AttendancePage({
     });
     if (!ok) return;
 
+    // Khi hủy: xử lý theo thời gian giảm dần (hủy Check-out trước, Check-in sau)
+    const orderedIds = [...ids].sort((idA, idB) => {
+      const a = logs.find((x) => x.id === idA);
+      const b = logs.find((x) => x.id === idB);
+      const tA = a ? new Date(a.scanned_at).getTime() : 0;
+      const tB = b ? new Date(b.scanned_at).getTime() : 0;
+      return isValid ? tA - tB : tB - tA;
+    });
+
     setBulkBusy(true);
     let done = 0;
-    for (const id of ids) {
+    for (const id of orderedIds) {
       try {
         await api.updateLogValidity(id, {
           is_valid: isValid,
@@ -490,30 +571,48 @@ export default function AttendancePage({
                           <p className="text-[11px] text-graphite-3">{log.work_date}</p>
                         </td>
                         <td className="px-3 py-2.5">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <StatusChip
-                              kind={
-                                log.event_type === "CHECK_IN"
-                                  ? "success"
-                                  : log.event_type === "CHECK_OUT"
-                                    ? "accent"
-                                    : "info"
-                              }
-                              label={log.event_type}
-                            />
-                            {log.is_manual ? (
-                              <StatusChip kind="manual" label="THỦ CÔNG" />
-                            ) : (
-                              <span className="font-mono-num text-[11px] text-graphite-2">
-                                {log.device_code || "—"}
-                              </span>
-                            )}
-                          </div>
-                          {log.manual_note && (
-                            <p className="mt-0.5 max-w-[220px] truncate text-[11px] text-manual" title={log.manual_note}>
-                              Ghi chú: {log.manual_note}
-                            </p>
-                          )}
+                          {(() => {
+                            const autoHint = autoScanHintById.get(log.id);
+                            return (
+                              <>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <StatusChip
+                                    kind={
+                                      log.event_type === "CHECK_IN"
+                                        ? "success"
+                                        : log.event_type === "CHECK_OUT"
+                                          ? "accent"
+                                          : "info"
+                                    }
+                                    label={log.event_type}
+                                  />
+                                  {autoHint && (
+                                    <span
+                                      className={`rounded-xs px-1.5 py-0.5 text-[10px] font-semibold ${
+                                        autoHint.isCheckIn
+                                          ? "bg-success-soft text-success"
+                                          : "bg-accent-soft text-accent"
+                                      }`}
+                                    >
+                                      {autoHint.isCheckIn ? "Check-in" : "Check-out"} · Lần {autoHint.order}
+                                    </span>
+                                  )}
+                                  {log.is_manual ? (
+                                    <StatusChip kind="manual" label="THỦ CÔNG" />
+                                  ) : (
+                                    <span className="font-mono-num text-[11px] text-graphite-2">
+                                      {log.device_code || "—"}
+                                    </span>
+                                  )}
+                                </div>
+                                {log.manual_note && (
+                                  <p className="mt-0.5 max-w-[220px] truncate text-[11px] text-manual" title={log.manual_note}>
+                                    Ghi chú: {log.manual_note}
+                                  </p>
+                                )}
+                              </>
+                            );
+                          })()}
                         </td>
                         <td className="px-3 py-2.5 font-mono-num font-semibold text-graphite">
                           {log.match_score != null ? log.match_score.toFixed(3) : "—"}
@@ -532,6 +631,14 @@ export default function AttendancePage({
                           <button
                             type="button"
                             onClick={async () => {
+                              if (log.is_valid && hasBlockingCheckout(log)) {
+                                toast.push(
+                                  "error",
+                                  "Không thể hủy Check-in trước",
+                                  "Cần hủy lượt Check-out hợp lệ trong ngày trước khi hủy Check-in."
+                                );
+                                return;
+                              }
                               const ok = await confirm({
                                 title: log.is_valid ? "Hủy hiệu lực lượt chấm công?" : "Khôi phục lượt chấm công?",
                                 body: `${log.full_name} lúc ${formatVnTime(log.scanned_at)} ngày ${log.work_date}.`,
