@@ -55,6 +55,13 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 }
 
 
+def get_spoof_model_name() -> str:
+    name = os.getenv("SPOOF_MODEL", "minifasnetv2").strip().lower()
+    if name not in ("minifasnetv2", "mobilenetv3_cdc"):
+        raise ValueError("SPOOF_MODEL phải là minifasnetv2 hoặc mobilenetv3_cdc.")
+    return name
+
+
 def get_default_settings() -> dict[str, Any]:
     return copy.deepcopy(DEFAULT_SETTINGS)
 
@@ -75,6 +82,7 @@ class AppConfig:
 
     # AI weights
     weights_dir: str
+    spoof_model: str
 
     # Chuyển đổi adapter Local <-> AWS
     storage_backend: str
@@ -121,6 +129,7 @@ def get_config() -> AppConfig:
         internal_secret=os.getenv("INTERNAL_SECRET", "dev-internal-secret-change-me"),
         internal_api_url=os.getenv("INTERNAL_API_URL", "http://api:8000"),
         weights_dir=os.getenv("WEIGHTS_DIR", "/app/weights"),
+        spoof_model=get_spoof_model_name(),
         storage_backend=os.getenv("STORAGE_BACKEND", "local").strip().lower(),
         local_storage_dir=os.getenv("LOCAL_STORAGE_DIR", "/app/local_storage"),
         queue_backend=os.getenv("QUEUE_BACKEND", "local").strip().lower(),

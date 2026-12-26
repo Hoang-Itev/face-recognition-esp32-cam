@@ -1307,7 +1307,11 @@ export function SettingsPage(_props: PageSharedProps) {
         <section className="optical-card col-span-6 p-5">
           <div className="mb-4 flex items-center gap-2 border-b border-paper-400 pb-3">
             <ShieldCheck className="h-4 w-4 text-success" />
-            <h2 className="type-h2 text-graphite">3. Passive Anti-Spoof (MiniFASNetV2)</h2>
+            <h2 className="type-h2 text-graphite">
+              3. Chống giả mạo thụ động
+              {health?.spoof_model === "minifasnetv2" && " (MiniFASNetV2)"}
+              {health?.spoof_model === "mobilenetv3_cdc" && " (MobileNetV3-Large + CDC)"}
+            </h2>
           </div>
 
           <div className="space-y-4">

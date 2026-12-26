@@ -108,14 +108,16 @@ def create_app(
             from app.ai_models import AIModelBundle, face_detector_name
 
             weights_path = Path(cfg.weights_dir)
-            required = face_detector_name() != "yunet"
+            required = face_detector_name() != "yunet" or cfg.spoof_model != "minifasnetv2"
             if required or weights_path.is_dir():
                 try:
-                    app.state.ai_models = AIModelBundle(weights_dir=weights_path)
-                    logger.info("Đã nạp AIModelBundle từ %s, detector=%s", weights_path,
-                                type(app.state.ai_models.detector).__name__)
+                    app.state.ai_models = AIModelBundle(
+                        weights_dir=weights_path, spoof_model_name=cfg.spoof_model
+                    )
+                    logger.info("Đã nạp AIModelBundle từ %s, detector=%s, spoof_model=%s",
+                                weights_path, type(app.state.ai_models.detector).__name__, cfg.spoof_model)
                 except Exception as exc:
-                    # Khi chủ động chọn YOLO, tránh báo API healthy dù chưa nạp được model.
+                    # Khi chủ động chọn YOLO hoặc CDC, tránh báo API healthy dù chưa nạp được model.
                     if required:
                         raise
                     logger.warning("Chưa nạp được AIModelBundle (%s): %s", weights_path, exc)
@@ -248,7 +250,7 @@ def create_app(
             )
             return fut.result(timeout=5.0)
 
-        # Lazy-load MiniFASNetV2 chỉ khi sub-mode SPOOF_TEST chạy
+        # Dùng cùng adapter hậu kiểm khi bật SPOOF_TEST
         spoof_proxy = None
         if hasattr(bundle, "infer_spoof"):
             class _LazySpoofProxy:
