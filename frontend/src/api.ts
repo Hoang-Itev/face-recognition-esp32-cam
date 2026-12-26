@@ -34,6 +34,7 @@ export interface TokenResponse {
 export interface HealthResponse {
   status: string;
   db_ok: boolean;
+  spoof_model?: "minifasnetv2" | "mobilenetv3_cdc";
   storage_backend: string;
   queue_backend: string;
   mqtt_backend: string;

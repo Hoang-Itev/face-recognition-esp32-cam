@@ -710,6 +710,7 @@ async def health_check(request: Request):
         
         "status": "ok" if db_ok else "degraded",
         "db_ok": db_ok,
+        "spoof_model": cfg.spoof_model,
         "storage_backend": cfg.storage_backend,
         "queue_backend": cfg.queue_backend,
         "mqtt_backend": cfg.mqtt_backend,

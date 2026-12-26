@@ -36,12 +36,12 @@ const VIO_TYPE_META: Record<
 > = {
   SPOOF_ATTEMPT: {
     label: "Giả mạo khuôn mặt (Spoof)",
-    desc: "MiniFASNetV2 phát hiện điểm thật thấp hơn ngưỡng giả mạo. Công đã bị tạm giữ/hủy.",
+    desc: "Điểm xác thực thấp hơn ngưỡng giả mạo. Lượt chấm công bị đánh dấu không hợp lệ.",
     chipKind: "danger",
   },
   NEED_REVIEW: {
     label: "Nghi ngờ — Cần duyệt mắt",
-    desc: "Điểm MiniFASNetV2 rơi vào vùng xám giữa ngưỡng giả và thật. Cần quản trị viên đối chiếu ảnh.",
+    desc: "Hệ thống chưa xác định được ảnh thật hay giả. Quản trị viên cần đối chiếu ảnh.",
     chipKind: "warn-outline",
   },
   ACTIVE_LIVENESS_FAILED: {
@@ -362,7 +362,7 @@ export default function ViolationsPage({
             <OpticalEmptyState
               variant="viewfinder"
               title="Chọn một mục để đối chiếu"
-              description="Ảnh hiện trường, chỉ số Cosine, điểm MiniFASNetV2 và các nút quyết định sẽ hiển thị tại đây."
+              description="Ảnh hiện trường, chỉ số Cosine, điểm xác thực và các nút quyết định sẽ hiển thị tại đây."
             />
           ) : (
             <div className="space-y-5">
@@ -463,7 +463,7 @@ export default function ViolationsPage({
                 </div>
               )}
 
-              {/* Khí cụ đo chỉ số AI (Cosine + MiniFASNetV2) */}
+              {/* Khí cụ đo chỉ số AI (Cosine + điểm xác thực) */}
               {(selected.match_score != null || selected.spoof_score != null) && (
                 <div className="flex flex-wrap items-center justify-around gap-4 rounded-md border border-paper-400 bg-paper-100/70 px-4 py-3">
                   {selected.match_score != null && (

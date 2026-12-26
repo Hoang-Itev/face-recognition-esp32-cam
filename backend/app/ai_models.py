@@ -3,7 +3,7 @@ Wrapper ONNX cho 4 model AI:
   1. YuNetFaceDetector hoặc YOLOFaceDetector — phát hiện khuôn mặt
   2. RTMPoseLandmarkModel — 106 landmarks + trích 5 điểm [104, 105, 54, 84, 90] + góc đầu (yaw, pitch, roll)
   3. MobileFaceNetRecogModel — căn chỉnh 5 điểm về 112x112 + vector 128-d L2-normalized
-  4. MiniFASNetV2SpoofModel — hậu kiểm chống giả mạo (80x80 BGR [0,255], crop scale=2.7, real index=1)
+  4. MiniFASNetV2 hoặc MobileNetV3-Large + CDC — hậu kiểm ảnh BGR crop 2.7x
 
 Quy ước góc đầu (độ) khớp test_02_pipeline.py:
   - yaw < 0: quay TRÁI (TURN_LEFT) | yaw > 0: quay PHẢI (TURN_RIGHT)
@@ -20,6 +20,8 @@ from typing import Any
 
 import cv2
 import numpy as np
+
+from app.config import get_spoof_model_name
 
 # 5 điểm trích từ 106 landmarks: [mắt trái, mắt phải, đầu mũi, khóe miệng trái, khóe miệng phải]
 KPS5_INDICES: tuple[int, int, int, int, int] = (104, 105, 54, 84, 90)
@@ -54,6 +56,7 @@ DEFAULT_YOLO_FILE = "best.onnx"
 DEFAULT_RTMPOSE_FILE = "landmark_106.onnx"
 DEFAULT_MOBILEFACENET_FILE = "recognition_v2.onnx"
 DEFAULT_MINIFASNET_FILE = "MiniFASNetV2.onnx"
+DEFAULT_CDC_FILE = "ptit_mnv3l_cdc_128.onnx"
 
 
 def _create_ort_session(
@@ -103,7 +106,7 @@ def crop_face_with_scale(
     border_mode: int = cv2.BORDER_REPLICATE,
 ) -> np.ndarray:
     """
-    Cắt khuôn mặt theo tỉ lệ phóng `scale` (mặc định 2.7x cho MiniFASNetV2 & ảnh bằng chứng).
+    Cắt khuôn mặt theo tỉ lệ phóng `scale` (mặc định 2.7x cho hậu kiểm & ảnh bằng chứng).
     Giữ tâm bbox đúng giữa ảnh cắt bằng cách padding/clamp an toàn khi khuôn mặt sát mép 640x480.
     """
     img_h, img_w = frame_bgr.shape[:2]
@@ -568,9 +571,15 @@ class MobileFaceNetRecogModel:
 
 
 # ---------------------------------------------------------------------------
-# 4. MiniFASNetV2 (Anti-Spoof: 80x80 BGR [0, 255], crop scale 2.7, real index 1)
+# 4. Chống giả mạo thụ động. Cả hai adapter đều nhận BGR [0, 255].
 # ---------------------------------------------------------------------------
-class MiniFASNetV2SpoofModel:
+class ONNXSpoofModel:
+    """Trả xác suất REAL từ logits, giữ nguyên thứ tự kênh BGR của OpenCV."""
+
+    def _validate_session(self) -> None:
+        if not self.session.get_inputs() or not self.session.get_outputs():
+            raise ValueError("Model chống giả mạo thiếu input hoặc output.")
+
     def __init__(
         self,
         model_path: str | Path,
@@ -579,9 +588,10 @@ class MiniFASNetV2SpoofModel:
         providers: list[str] | None = None,
     ):
         self.session = _create_ort_session(model_path, providers=providers)
+        self._validate_session()
         inp = self.session.get_inputs()[0]
         self.input_name = inp.name
-        shape = inp.shape  # kỳ vọng (N, 3, 80, 80)
+        shape = inp.shape
         self.input_h = int(shape[2]) if len(shape) == 4 and isinstance(shape[2], int) else 80
         self.input_w = int(shape[3]) if len(shape) == 4 and isinstance(shape[3], int) else 80
         self.output_name = self.session.get_outputs()[0].name
@@ -592,14 +602,16 @@ class MiniFASNetV2SpoofModel:
     def infer(self, crop_27x_bgr: np.ndarray) -> float:
         """Nhận ảnh cắt BGR tỉ lệ 2.7x, trả về real_score trong [0.0, 1.0]."""
         if crop_27x_bgr is None or crop_27x_bgr.size == 0:
-            raise ValueError("Ảnh đầu vào cho MiniFASNetV2 bị rỗng.")
+            raise ValueError("Ảnh đầu vào cho hậu kiểm bị rỗng.")
 
         resized = cv2.resize(crop_27x_bgr, (self.input_w, self.input_h), interpolation=cv2.INTER_LINEAR)
-        # Silent-Face MiniFASNetV2 nhận BGR giữ nguyên dải [0, 255] float32
+        # Bản export CDC tự đổi BGR sang RGB và chuẩn hóa ImageNet trong graph.
         blob = np.transpose(resized.astype(np.float32), (2, 0, 1))[np.newaxis, ...]
         raw = self.session.run([self.output_name], {self.input_name: np.ascontiguousarray(blob)})[0]
 
         scores = np.asarray(raw, dtype=np.float32).reshape(-1)
+        if not scores.size or not np.isfinite(scores).all():
+            raise ValueError("Điểm hậu kiểm rỗng hoặc không hữu hạn.")
         if self.apply_softmax:
             shifted = scores - np.max(scores)
             exp = np.exp(shifted)
@@ -607,15 +619,51 @@ class MiniFASNetV2SpoofModel:
         else:
             probs = scores
 
-        if self.real_class_index >= probs.shape[0]:
+        if not 0 <= self.real_class_index < probs.shape[0]:
             raise ValueError(
-                f"MiniFASNetV2 trả {probs.shape[0]} lớp, không tồn tại real_class_index={self.real_class_index}."
+                f"Model hậu kiểm trả {probs.shape[0]} lớp, không tồn tại real_class_index={self.real_class_index}."
             )
         return float(np.clip(probs[self.real_class_index], 0.0, 1.0))
 
 
+class MiniFASNetV2SpoofModel(ONNXSpoofModel):
+    """Giữ adapter cũ cho MiniFASNetV2, mặc định 80x80 và REAL ở cột 1."""
+
+
+class MobileNetV3CDCSpoofModel(ONNXSpoofModel):
+    """Bản export PTIT, FP32 BGR 128x128, hai logits [SPOOF, REAL]."""
+
+    def _validate_session(self) -> None:
+        inputs, outputs = self.session.get_inputs(), self.session.get_outputs()
+
+        def matches(tensors, name, dims):
+            if len(tensors) != 1:
+                return False
+            t = tensors[0]
+            return (t.name == name and t.type == "tensor(float)" and t.shape
+                    and t.shape[1:] == dims
+                    and (not isinstance(t.shape[0], int) or t.shape[0] == 1))
+
+        if not matches(inputs, "bgr", [3, 128, 128]) or not matches(outputs, "logits", [2]):
+            raise ValueError(
+                "MobileNetV3 CDC cần ONNX FP32 bgr [N,3,128,128] -> logits [N,2] "
+                "hỗ trợ batch 1, thứ tự SPOOF, REAL."
+            )
+
+
+def create_spoof_model(
+    weights_dir: Path, name: str, minifasnet_file: str = DEFAULT_MINIFASNET_FILE
+) -> ONNXSpoofModel:
+    """Cùng lựa chọn trọng số cho SPOOF_TEST và worker hậu kiểm."""
+    if name == "minifasnetv2":
+        return MiniFASNetV2SpoofModel(weights_dir / minifasnet_file)
+    if name == "mobilenetv3_cdc":
+        return MobileNetV3CDCSpoofModel(weights_dir / DEFAULT_CDC_FILE)
+    raise ValueError(f"SPOOF_MODEL không được hỗ trợ: {name!r}")
+
+
 # ---------------------------------------------------------------------------
-# Bundle tiện dụng cho api (lazy-load MiniFASNetV2 chỉ khi chạy SPOOF_TEST)
+# Bundle tiện dụng cho API
 # ---------------------------------------------------------------------------
 class AIModelBundle:
     def __init__(
@@ -626,26 +674,30 @@ class AIModelBundle:
         mobilefacenet_file: str = DEFAULT_MOBILEFACENET_FILE,
         minifasnet_file: str = DEFAULT_MINIFASNET_FILE,
         load_spoof_immediately: bool = False,
+        spoof_model_name: str | None = None,
     ):
         base_dir = Path(weights_dir or os.getenv("WEIGHTS_DIR", "/app/weights"))
         self.weights_dir = base_dir
-        self._minifasnet_path = base_dir / minifasnet_file
+        self._minifasnet_file = minifasnet_file
+        self.spoof_model_name = get_spoof_model_name() if spoof_model_name is None else spoof_model_name
         self._spoof_lock = threading.Lock()
 
         self.detector = create_face_detector(base_dir, yunet_file)
         self.landmark_model = RTMPoseLandmarkModel(base_dir / rtmpose_file)
         self.recog_model = MobileFaceNetRecogModel(base_dir / mobilefacenet_file)
-        self.spoof_model: MiniFASNetV2SpoofModel | None = None
+        self.spoof_model: ONNXSpoofModel | None = None
 
-        if load_spoof_immediately:
+        if load_spoof_immediately or self.spoof_model_name != "minifasnetv2":
             self.ensure_spoof_model()
 
-    def ensure_spoof_model(self) -> MiniFASNetV2SpoofModel:
-        """Lazy-load MiniFASNetV2 an toàn luồng khi bật sub-mode SPOOF_TEST."""
+    def ensure_spoof_model(self) -> ONNXSpoofModel:
+        """Chỉ khởi tạo một lần, kể cả khi nhiều camera cùng bật SPOOF_TEST."""
         if self.spoof_model is None:
             with self._spoof_lock:
                 if self.spoof_model is None:
-                    self.spoof_model = MiniFASNetV2SpoofModel(self._minifasnet_path)
+                    self.spoof_model = create_spoof_model(
+                        self.weights_dir, self.spoof_model_name, self._minifasnet_file
+                    )
         return self.spoof_model
 
     # 3 hàm rút gọn khớp ScriptableAIForAPI (dùng trực tiếp cho Enroll / Upload)

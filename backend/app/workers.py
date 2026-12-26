@@ -1,7 +1,7 @@
 """
 2 worker nền độc lập khỏi tiến trình FastAPI WebSocket:
   - worker_spoof: quét attendance_logs PENDING (Local) hoặc SQS Long Polling 20s (AWS),
-    chạy MiniFASNetV2 theo 3 vùng điểm (REAL / NEED_REVIEW / SPOOF_DETECTED), retry tối đa
+    chạy model hậu kiểm theo 3 vùng điểm (REAL / NEED_REVIEW / SPOOF_DETECTED), retry tối đa
     3 lần, bắn Telegram, gọi POST /internal/events đẩy SPOOF_UPDATED lên Dashboard và đo
     T_async_spoof = T_sqs_wait + T_s3_dl + T_minifas + T_db_update.
   - worker_scheduler: job 23:55 quét MISSING_CHECKOUT (idempotent) & job 23:59 gửi
@@ -438,7 +438,7 @@ async def process_sqs_batch(
 ) -> int:
     """
     Kéo tối đa 10 message từ Amazon SQS (Long Polling 20s), tính T_sqs_wait trên cùng
-    đồng hồ đơn điệu EC2 (hoặc fallback SentTimestamp), chạy MiniFASNetV2 và xóa tin SQS.
+    đồng hồ đơn điệu EC2 (hoặc fallback SentTimestamp), chạy model hậu kiểm và xóa tin SQS.
     """
     messages = await asyncio.to_thread(
         queue.receive_spoof_jobs,
@@ -678,15 +678,15 @@ async def _post_internal_event(event_type: str, payload: dict[str, Any]) -> None
 
 
 async def _run_spoof_loop() -> None:
-    from app.ai_models import DEFAULT_MINIFASNET_FILE, MiniFASNetV2SpoofModel
+    from app.ai_models import create_spoof_model
 
     cfg = get_config()
     logging.basicConfig(level=cfg.log_level)
+    spoof_model = create_spoof_model(Path(cfg.weights_dir), cfg.spoof_model)
     pool = await create_db_pool()
     storage = get_storage()
     queue = get_queue()
     notify = get_notifier()
-    spoof_model = MiniFASNetV2SpoofModel(Path(cfg.weights_dir) / DEFAULT_MINIFASNET_FILE)
     stop_event = asyncio.Event()
 
     loop = asyncio.get_running_loop()
@@ -698,7 +698,8 @@ async def _run_spoof_loop() -> None:
 
     use_sqs = cfg.queue_backend == "sqs"
     logger.info(
-        "worker_spoof đã khởi động (queue_backend=%s, storage=%s)",
+        "worker_spoof đã khởi động (spoof_model=%s, queue_backend=%s, storage=%s)",
+        cfg.spoof_model,
         cfg.queue_backend,
         cfg.storage_backend,
     )
