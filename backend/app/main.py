@@ -105,14 +105,19 @@ def create_app(
 
         # Nạp model ONNX khi chạy server thật (không nạp khi test inject mock)
         if not ai_injected and app.state.ai_models is None:
-            weights_path = Path(cfg.weights_dir)
-            if weights_path.is_dir():
-                try:
-                    from app.ai_models import AIModelBundle
+            from app.ai_models import AIModelBundle, face_detector_name
 
+            weights_path = Path(cfg.weights_dir)
+            required = face_detector_name() != "yunet"
+            if required or weights_path.is_dir():
+                try:
                     app.state.ai_models = AIModelBundle(weights_dir=weights_path)
-                    logger.info("Đã nạp AIModelBundle từ %s", weights_path)
+                    logger.info("Đã nạp AIModelBundle từ %s, detector=%s", weights_path,
+                                type(app.state.ai_models.detector).__name__)
                 except Exception as exc:
+                    # Khi chủ động chọn YOLO, tránh báo API healthy dù chưa nạp được model.
+                    if required:
+                        raise
                     logger.warning("Chưa nạp được AIModelBundle (%s): %s", weights_path, exc)
 
         # Kết nối MQTT broker khi chạy server thật (tránh mở socket thừa trong pytest)

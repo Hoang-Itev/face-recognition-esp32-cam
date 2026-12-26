@@ -1,6 +1,6 @@
 """
 Wrapper ONNX cho 4 model AI:
-  1. YuNetFaceDetector (kế thừa BaseFaceDetector) — phát hiện khuôn mặt
+  1. YuNetFaceDetector hoặc YOLOFaceDetector — phát hiện khuôn mặt
   2. RTMPoseLandmarkModel — 106 landmarks + trích 5 điểm [104, 105, 54, 84, 90] + góc đầu (yaw, pitch, roll)
   3. MobileFaceNetRecogModel — căn chỉnh 5 điểm về 112x112 + vector 128-d L2-normalized
   4. MiniFASNetV2SpoofModel — hậu kiểm chống giả mạo (80x80 BGR [0,255], crop scale=2.7, real index=1)
@@ -50,6 +50,7 @@ FACE_3D_MODEL_5PTS = np.array(
 
 # Tên file mặc định trong WEIGHTS_DIR (đổi tại đây hoặc truyền đường dẫn riêng nếu khác)
 DEFAULT_YUNET_FILE = "yunet.onnx"
+DEFAULT_YOLO_FILE = "best.onnx"
 DEFAULT_RTMPOSE_FILE = "landmark_106.onnx"
 DEFAULT_MOBILEFACENET_FILE = "recognition_v2.onnx"
 DEFAULT_MINIFASNET_FILE = "MiniFASNetV2.onnx"
@@ -251,10 +252,10 @@ def _build_topdown_affine(
 
 
 # ---------------------------------------------------------------------------
-# 1. Face Detector trừu tượng & YuNet
+# 1. Face Detector trừu tượng, YuNet và YOLO
 # ---------------------------------------------------------------------------
 class BaseFaceDetector(ABC):
-    """Lớp trừu tượng giúp dễ thay YuNet bằng SCRFD/RetinaFace sau này mà không sửa pipeline."""
+    """Detector luôn trả tọa độ trên frame gốc cho tracker và landmark."""
 
     @abstractmethod
     def detect(self, frame_bgr: np.ndarray) -> list[dict[str, Any]]:
@@ -329,6 +330,84 @@ class YuNetFaceDetector(BaseFaceDetector):
 
         results.sort(key=lambda item: item["score"], reverse=True)
         return results
+
+
+class YOLOFaceDetector(BaseFaceDetector):
+    """YOLO11 detect một lớp face, ONNX FP32 640 vuông, không nhúng NMS."""
+
+    SIZE = 640
+
+    def __init__(self, model_path: str | Path, score_threshold: float = 0.5,
+                 nms_threshold: float = 0.45):
+        if not (0 < score_threshold < 1 and 0 < nms_threshold < 1):
+            raise ValueError("YOLO_CONF và YOLO_IOU phải nằm trong khoảng (0, 1).")
+        self.score_threshold = score_threshold
+        self.nms_threshold = nms_threshold
+        self.session = _create_ort_session(model_path)
+        inputs, outputs = self.session.get_inputs(), self.session.get_outputs()
+        # Loại nhầm model COCO, model có landmark hoặc ONNX đã tích hợp NMS.
+        if (len(inputs) != 1 or inputs[0].type != "tensor(float)"
+                or inputs[0].shape != [1, 3, self.SIZE, self.SIZE]
+                or len(outputs) != 1 or outputs[0].shape != [1, 5, 8400]):
+            raise ValueError(
+                f"{model_path}: cần YOLO11 face FP32 [1,3,640,640] -> [1,5,8400] "
+                f"(nms=False), nhận {[i.shape for i in inputs]} -> {[o.shape for o in outputs]}"
+            )
+        self.input_name = inputs[0].name
+
+    def detect(self, frame_bgr: np.ndarray) -> list[dict[str, Any]]:
+        if frame_bgr is None or frame_bgr.size == 0:
+            return []
+        h, w = frame_bgr.shape[:2]
+        scale = self.SIZE / max(w, h)
+        rw, rh = max(1, round(w * scale)), max(1, round(h * scale))
+        left, top = (self.SIZE - rw) // 2, (self.SIZE - rh) // 2
+        canvas = np.full((self.SIZE, self.SIZE, 3), 114, dtype=np.uint8)
+        canvas[top:top + rh, left:left + rw] = (
+            frame_bgr if (rw, rh) == (w, h) else cv2.resize(frame_bgr, (rw, rh))
+        )
+        blob = cv2.dnn.blobFromImage(canvas, scalefactor=1 / 255.0, swapRB=True)
+        # Mỗi dự đoán là cx, cy, w, h, p(face). Không có cột objectness riêng.
+        pred = self.session.run(None, {self.input_name: blob})[0][0].T
+        keep = (pred[:, 4] >= self.score_threshold) & np.isfinite(pred).all(axis=1)
+        pred = pred[keep]
+        if not len(pred):
+            return []
+        # Hoàn tác letterbox trước khi trả bbox cho RTMPose và crop hậu kiểm.
+        center = pred[:, :2] - np.array([left, top], dtype=np.float32)
+        half = pred[:, 2:4] / 2
+        factors = np.array([w / rw, h / rh], dtype=np.float32)
+        lo = np.clip(np.rint((center - half) * factors), 0, [w, h]).astype(int)
+        hi = np.clip(np.rint((center + half) * factors), 0, [w, h]).astype(int)
+        valid = (hi > lo).all(axis=1)
+        if not valid.any():
+            return []
+        boxes = np.column_stack((lo[valid], (hi - lo)[valid])).tolist()
+        scores = pred[valid, 4].tolist()
+        # Lọc confidence đã thực hiện ở trên, không giới hạn số người tại đây.
+        indices = cv2.dnn.NMSBoxes(boxes, scores, 0.0, self.nms_threshold)
+        results = []
+        for i in np.asarray(indices).reshape(-1):
+            x, y, bw, bh = boxes[i]
+            results.append({"bbox": (x, y, x + bw, y + bh), "score": scores[i]})
+        return sorted(results, key=lambda face: face["score"], reverse=True)
+
+
+def face_detector_name() -> str:
+    return os.getenv("FACE_DETECTOR", "yunet").strip().lower()
+
+
+def create_face_detector(weights_dir: Path, yunet_file: str = DEFAULT_YUNET_FILE) -> BaseFaceDetector:
+    name = face_detector_name()
+    if name == "yunet":
+        return YuNetFaceDetector(weights_dir / yunet_file)
+    if name == "yolo":
+        return YOLOFaceDetector(
+            weights_dir / DEFAULT_YOLO_FILE,
+            score_threshold=float(os.getenv("YOLO_CONF", "0.50")),
+            nms_threshold=float(os.getenv("YOLO_IOU", "0.45")),
+        )
+    raise ValueError(f"FACE_DETECTOR={name!r} không hợp lệ. Chọn yunet hoặc yolo.")
 
 
 # ---------------------------------------------------------------------------
@@ -553,7 +632,7 @@ class AIModelBundle:
         self._minifasnet_path = base_dir / minifasnet_file
         self._spoof_lock = threading.Lock()
 
-        self.detector: BaseFaceDetector = YuNetFaceDetector(base_dir / yunet_file)
+        self.detector = create_face_detector(base_dir, yunet_file)
         self.landmark_model = RTMPoseLandmarkModel(base_dir / rtmpose_file)
         self.recog_model = MobileFaceNetRecogModel(base_dir / mobilefacenet_file)
         self.spoof_model: MiniFASNetV2SpoofModel | None = None
