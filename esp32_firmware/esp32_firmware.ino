@@ -16,20 +16,6 @@
   WiFiClientSecure mqttNetClient;
   static bool g_ntpStarted = false;
   static bool g_timeSynced = false;
-
-  static void ensureTimeSynced() {
-    if (g_timeSynced || WiFi.status() != WL_CONNECTED) return;
-    if (!g_ntpStarted) {
-      configTime(7 * 3600, 0, "pool.ntp.org", "time.google.com");
-      g_ntpStarted = true;
-      LOGLN("[NTP] Dang dong bo thoi gian cho TLS...");
-    }
-    time_t now = time(nullptr);
-    if (now > 1700000000) {
-      g_timeSynced = true;
-      LOGF("[NTP] Dong bo thanh cong (epoch=%ld)\n", (long)now);
-    }
-  }
 #else
   WiFiClient mqttNetClient;
 #endif
@@ -559,6 +545,22 @@ static void onMqttMessage(char* topic, byte* payload, unsigned int length) {
   }
 }
 
+#ifdef USE_CLOUD_TLS
+static void ensureTimeSynced() {
+  if (g_timeSynced || WiFi.status() != WL_CONNECTED) return;
+  if (!g_ntpStarted) {
+    configTime(7 * 3600, 0, "pool.ntp.org", "time.google.com");
+    g_ntpStarted = true;
+    LOGLN("[NTP] Dang dong bo thoi gian cho TLS...");
+  }
+  time_t now = time(nullptr);
+  if (now > 1700000000) {
+    g_timeSynced = true;
+    LOGF("[NTP] Dong bo thanh cong (epoch=%ld)\n", (long)now);
+  }
+}
+#endif
+
 static void ensureWifiConnected() {
   if (WiFi.status() == WL_CONNECTED) return;
   unsigned long now = millis();
@@ -573,9 +575,9 @@ static void ensureMqttConnected() {
   if (WiFi.status() != WL_CONNECTED) return;
   if (g_mqtt.connected()) return;
 
-  #ifdef USE_CLOUD_TLS
-    if (!g_timeSynced) return;
-  #endif
+#ifdef USE_CLOUD_TLS
+  if (!g_timeSynced) return;
+#endif
 
   unsigned long now = millis();
   if (now - g_lastMqttRetryMs < MQTT_RETRY_MS) return;
@@ -606,6 +608,12 @@ static void ensureMqttConnected() {
     g_lastTelemetryMs = millis();
   } else {
     LOGF("[MQTT] Loi ket noi rc=%d\n", g_mqtt.state());
+#ifdef USE_CLOUD_TLS
+    char tlsErr[128] = {0};
+    int errCode = mqttNetClient.lastError(tlsErr, sizeof(tlsErr));
+    LOGF("[TLS] err=%d (%s) | free_heap=%u KB\n",
+         errCode, tlsErr, (unsigned)(ESP.getFreeHeap() / 1024));
+#endif
   }
 }
 

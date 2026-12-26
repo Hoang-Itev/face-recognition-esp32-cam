@@ -1,7 +1,7 @@
 #pragma once
 
 // Bỏ comment dòng dưới ở GĐ 6 khi chuyển sang AWS IoT Core (TLS 8883) & WSS (443)
-// #define USE_CLOUD_TLS
+#define USE_CLOUD_TLS
 
 // Đặt về 0 khi chạy benchmark độ trễ để tránh nhiễu từ Serial
 #define ENABLE_SERIAL_DEBUG      1
