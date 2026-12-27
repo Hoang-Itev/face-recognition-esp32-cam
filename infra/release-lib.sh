@@ -1,5 +1,5 @@
 # Shared runtime checks and failure recovery. Source only after acquiring the release lock.
-source infra/deploy-frontend.sh
+source "$(dirname "${BASH_SOURCE[0]}")/deploy-frontend.sh"
 dc=(sudo docker compose -f docker-compose.prod.yml)
 services=(api worker_spoof worker_scheduler)
 workers=(worker_spoof worker_scheduler)

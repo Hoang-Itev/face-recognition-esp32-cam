@@ -30,6 +30,38 @@ Khi thấy `DEPLOY OK <commit>`, đối chiếu commit với GitHub rồi làm m
 - Nếu build lỗi, sửa trên GitHub và chạy lại cùng lệnh. Khi thay ứng dụng gặp lỗi, script cố gắng khôi phục image và giao diện cũ. Git vẫn giữ mã vừa kéo. Mốc thành công trong `.git/attendance-release` chỉ đổi sau khi các kiểm tra đạt.
 - Nếu khôi phục lỗi, kiểm tra `sudo docker ps -a`. Sau khi xử lý nguyên nhân, dùng `bash /home/ubuntu/app/infra/deploy.sh --full` để build lại cả hai phần. Cũng dùng tùy chọn này khi cần đồng bộ lại sau khi triển khai thủ công.
 
+## Giữ cố định bản đang chạy để demo
+
+Chạy bằng tài khoản `ubuntu` trên EC2 khi hệ thống và RDS đang hoạt động tốt. Sau khi lấy script từ GitHub, **lưu trước khi deploy bản mới**.
+
+```bash
+cd /home/ubuntu/app &&
+git pull --ff-only origin main &&
+bash infra/stable.sh save
+```
+
+Chờ `STABLE SAVED`. Script kiểm tra API, DB và hai worker, đối chiếu trang web qua Caddy, sao chép file web và ONNX, rồi xuất Docker image của ba container đang chạy vào một file nén. Lệnh này không chạy build hay khởi động lại camera. Mã commit của lần deploy cũ chỉ để tham khảo. Ngay cả khi đã pull mã mới, bản lưu vẫn lấy từ ứng dụng đang chạy.
+
+Thư mục `/home/ubuntu/attendance-stable` nằm ngoài Git. Lệnh lưu từ chối ghi đè. Các lần deploy hay rollback thông thường không luân chuyển thư mục này. Nên sao chép toàn bộ thư mục về nơi riêng vì nếu mất ổ đĩa EC2 thì bản lưu trên đó cũng mất. Không đưa bản lưu lên GitHub.
+
+Kiểm tra bản cố định mà không đổi ứng dụng
+
+```bash
+bash ~/attendance-stable/stable.sh check
+```
+
+`STABLE OK` xác nhận các file còn nguyên và cấu hình Compose, model còn khớp. Khi thật sự muốn quay lại bản demo, chạy
+
+```bash
+bash ~/attendance-stable/stable.sh restore
+```
+
+Chờ `STABLE RESTORED` rồi làm mới trình duyệt và thử camera. Script dùng lại các image có sẵn hoặc nạp từ file nén nếu Docker đã dọn chúng. Script có thể dùng lại nhiều lần. Nếu phải thay backend, camera có thể ngắt tạm thời. Nếu khôi phục lỗi, script cố đưa ứng dụng về trạng thái trước lệnh restore.
+
+- Bản lưu dành cho cùng máy chủ với dự án tại `~/app`. Không có dữ liệu RDS, S3, file `.env`, chứng chỉ, firmware hoặc hạ tầng AWS. Cần giữ cấu hình và schema tương thích.
+- File ONNX được sao lưu tại `~/attendance-stable/backend/weights/`. Nếu file đang dùng đã đổi hoặc bị thiếu, script dừng để tránh tự ghi đè model. Tương tự, cần kiểm tra riêng nếu Compose đã thay đổi.
+- Khi restore thực sự thay ứng dụng, mốc rollback thông thường bị vô hiệu hóa. Bản cố định vẫn còn nguyên. Lần chạy `deploy.sh` kế tiếp sẽ đồng bộ cả frontend và backend theo main mới nhất.
+
 ## Quay lại bản trước
 
 Khi bản mới vẫn chạy nhưng có lỗi nghiệp vụ, dùng tài khoản `ubuntu` trên EC2. Có thể kiểm tra bản dự phòng trước mà không khởi động lại dịch vụ
