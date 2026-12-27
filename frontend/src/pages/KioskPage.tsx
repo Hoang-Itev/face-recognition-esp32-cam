@@ -32,6 +32,7 @@ import {
   useToast,
 } from "../optical";
 import type { PageSharedProps } from "../App";
+import { drawMirrorFrame, mirrorInstruction } from "../cameraMirror";
 
 // ---------------------------------------------------------------------------
 // Cấu hình mũi tên 360° co giãn & làm mượt góc quay đầu
@@ -362,7 +363,7 @@ function drawNoseArrow(
 ) {
   ctx.save();
 
-  // Nếu camera bị lật gương trái/phải, chỉ cần đổi thành: const vx = -yaw / MAX_YAW_DEG;
+  // The canvas already reflects the arrow together with the nose.
   const vx = yaw / MAX_YAW_DEG;
   const vy = -pitch / MAX_PITCH_DEG;
   const mag = Math.hypot(vx, vy);
@@ -510,11 +511,12 @@ function resultText(ov: KioskOverlay, b: KioskBoxEx) {
   }
   if (b.outcome === "ACTIVE_LIVENESS_FAILED") return "Hết thời gian. Thử lại sau 3 giây";
   if (b.outcome === "UNKNOWN_FACE") return "Chưa nhận ra. Vui lòng thử lại";
-  return b.message || b.instruction || b.employee_name || "";
+  return b.message || mirrorInstruction(b.instruction || "") || b.employee_name || "";
 }
 
 // Keep labels on the image coordinates in both layouts, including letterboxed video.
 function drawLabels(ctx: CanvasRenderingContext2D, ov: KioskOverlay, w: number, h: number) {
+  ctx.resetTransform(); // Keep text readable and align each label with its reflected face.
   const used: number[][] = [];
   ctx.font = '700 16px "Plus Jakarta Sans", sans-serif';
   for (const box of ov.boxes) {
@@ -523,7 +525,7 @@ function drawLabels(ctx: CanvasRenderingContext2D, ov: KioskOverlay, w: number, 
     if (!text) continue;
     const [left, top, right, bottom] = b.bbox;
     const width = Math.min(w - 8, ctx.measureText(text).width + 22);
-    const x = Math.max(4, Math.min(w - width - 4, (left + right - width)/2));
+    const x = Math.max(4, Math.min(w - width - 4, w - (left + right + width)/2));
     const y = [bottom + 5, top - 35, h - 38, h - 72, h - 106, 48].find(y =>
       y >= 4 && y + 30 < h && !used.some(([x0, y0, x1]) => x < x1 && x + width > x0 && Math.abs(y0-y) < 32)
     ) ?? Math.max(4, Math.min(bottom, h - 34));
@@ -597,7 +599,7 @@ function KioskGridTile({
       canvas.height = h;
     }
     frameSizeRef.current = { w, h };
-    ctx.drawImage(bitmap, 0, 0, w, h);
+    drawMirrorFrame(ctx, bitmap, w, h);
     bitmap.close();
 
     const nowMs = performance.now();
@@ -906,7 +908,7 @@ export default function KioskPage({
     }
     frameSizeRef.current = { w, h };
 
-    ctx.drawImage(bitmap, 0, 0, w, h);
+    drawMirrorFrame(ctx, bitmap, w, h);
     bitmap.close();
     hasFrameRef.current = true;
 
@@ -1577,6 +1579,7 @@ export default function KioskPage({
                 src={snapshotUrl}
                 alt={`Snapshot ${activeDeviceId}`}
                 className="mx-auto max-h-[65vh] w-auto rounded-xs"
+                style={snapshotUrl.startsWith("blob:") ? { transform: "scaleX(-1)" } : undefined}
               />
             </div>
             <div className="flex items-center justify-end gap-2 border-t border-paper-400 px-5 py-3">

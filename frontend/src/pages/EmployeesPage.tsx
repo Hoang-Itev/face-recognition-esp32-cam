@@ -42,13 +42,15 @@ import {
   useToast,
 } from "../optical";
 import type { PageSharedProps } from "../App";
+import { drawMirrorFrame, mirrorInstruction } from "../cameraMirror";
 
 const POSE_SLOTS: Array<{ key: PoseType; label: string; slotIdx: number }> = [
   { key: "FRONTAL", label: "Chính diện 1", slotIdx: 0 },
   { key: "FRONTAL", label: "Chính diện 2", slotIdx: 1 },
   { key: "FRONTAL", label: "Chính diện 3", slotIdx: 2 },
-  { key: "LEFT", label: "Quay Trái", slotIdx: 3 },
-  { key: "RIGHT", label: "Quay Phải", slotIdx: 4 },
+  // Keep the original capture order. Labels follow the reflected view.
+  { key: "LEFT", label: "Quay phải", slotIdx: 3 },
+  { key: "RIGHT", label: "Quay trái", slotIdx: 4 },
   { key: "UP", label: "Ngước Lên", slotIdx: 5 },
   { key: "DOWN", label: "Cúi Xuống", slotIdx: 6 },
 ];
@@ -549,7 +551,7 @@ function CameraEnrollModal({
               canvas.height = h;
             }
             frameSizeRef.current = { w, h };
-            ctx.drawImage(bmp, 0, 0, w, h);
+            drawMirrorFrame(ctx, bmp, w, h);
 
             const nowMs = performance.now();
             if (!poseSmoothRef.current) poseSmoothRef.current = new Map();
@@ -626,6 +628,7 @@ function CameraEnrollModal({
                 drawNoseArrow(ctx, smoothed.noseX, smoothed.noseY, smoothed.yaw, smoothed.pitch, bw, w, h);
               }
             }
+            ctx.resetTransform();
           }
         }
         bmp.close();
@@ -798,7 +801,7 @@ function CameraEnrollModal({
                     }`}
                   >
                     <span className="font-mono-num text-[11px] font-bold">
-                      {samples[i] ? <img src={samples[i]} alt={`Ảnh ${i+1}`} className="aspect-square w-full object-contain" />
+                      {samples[i] ? <img src={samples[i]} alt={`Ảnh ${i+1}`} className="aspect-square w-full object-contain -scale-x-100" />
                         : filled ? "Đã chụp" : `${i + 1}`}
                     </span>
                     <span className="mt-0.5 text-[10px] font-medium leading-tight">
@@ -844,7 +847,7 @@ function CameraEnrollModal({
                       >
                         <p className="text-[13px] font-semibold">Chụp theo hướng dẫn</p>
                         <p className="mt-0.5 text-[11px] text-graphite-2">
-                          3 thẳng + trái + phải + ngước + cúi (khuyên dùng)
+                          3 thẳng + phải + trái + ngước + cúi (khuyên dùng)
                         </p>
                       </button>
                       <button
@@ -875,7 +878,7 @@ function CameraEnrollModal({
                         : stream !== "live" ? "Đang chờ hình ảnh…"
                         : phase === "PREVIEW" ? previewHint || "Đã sẵn sàng chụp"
                         : guide?.error ? "Phiên đã gián đoạn. Vui lòng mở lại camera."
-                        : guide?.instruction || "Nhìn thẳng vào camera"}
+                        : mirrorInstruction(guide?.instruction || "Nhìn thẳng vào camera")}
                     </p>
                     {phase === "ENROLLING" && <p>Còn {remainingSec} giây để hoàn tất</p>}
                     {wasAttendance && <p className="mt-2 text-xs">Camera sẽ tiếp tục chấm công khi kết thúc phiên.</p>}
@@ -889,7 +892,7 @@ function CameraEnrollModal({
                     {showAngles ? "Ẩn góc quay" : "Xem góc quay"}
                   </button>
                   {showAngles && <div className="flex justify-around">
-                    <ProtractorArc angle={liveAngles.yaw} label="Trái / phải" size={96} />
+                    <ProtractorArc angle={-liveAngles.yaw} label="Trái / phải" size={96} />
                     <ProtractorArc angle={liveAngles.pitch} label="Lên / xuống" size={96} />
                   </div>}
                 </>
