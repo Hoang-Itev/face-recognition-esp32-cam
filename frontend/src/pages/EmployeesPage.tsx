@@ -42,7 +42,7 @@ import {
   useToast,
 } from "../optical";
 import type { PageSharedProps } from "../App";
-import { drawMirrorFrame, mirrorInstruction } from "../cameraMirror";
+import { drawMirrorFrame, mirrorInstruction, reflectCamera } from "../cameraMirror";
 
 const POSE_SLOTS: Array<{ key: PoseType; label: string; slotIdx: number }> = [
   { key: "FRONTAL", label: "Chính diện 1", slotIdx: 0 },
@@ -396,6 +396,7 @@ function CameraEnrollModal({
   const [remainingSec, setRemainingSec] = useState(90);
   const [totalSec, setTotalSec] = useState(90);
   const [guide, setGuide] = useState<EnrollGuideEx | null>(null);
+  const reflect = reflectCamera(deviceId);
   const [liveAngles, setLiveAngles] = useState<{ yaw: number; pitch: number }>({ yaw: 0, pitch: 0 });
   const [lastOverlayMode, setLastOverlayMode] = useState<string | null>(null);
   const [enrollError, setEnrollError] = useState<string | null>(null);
@@ -551,7 +552,7 @@ function CameraEnrollModal({
               canvas.height = h;
             }
             frameSizeRef.current = { w, h };
-            drawMirrorFrame(ctx, bmp, w, h);
+            drawMirrorFrame(ctx, bmp, w, h, reflect);
 
             const nowMs = performance.now();
             if (!poseSmoothRef.current) poseSmoothRef.current = new Map();
@@ -801,11 +802,11 @@ function CameraEnrollModal({
                     }`}
                   >
                     <span className="font-mono-num text-[11px] font-bold">
-                      {samples[i] ? <img src={samples[i]} alt={`Ảnh ${i+1}`} className="aspect-square w-full object-contain -scale-x-100" />
+                      {samples[i] ? <img src={samples[i]} alt={`Ảnh ${i+1}`} className={`aspect-square w-full object-contain ${reflect ? "-scale-x-100" : ""}`} />
                         : filled ? "Đã chụp" : `${i + 1}`}
                     </span>
                     <span className="mt-0.5 text-[10px] font-medium leading-tight">
-                      {freeMode ? `Ảnh ${i + 1}` : slot.label}
+                      {freeMode ? `Ảnh ${i + 1}` : !reflect && slot.key === "LEFT" ? "Quay trái" : !reflect && slot.key === "RIGHT" ? "Quay phải" : slot.label}
                     </span>
                   </div>
                 );
@@ -878,7 +879,7 @@ function CameraEnrollModal({
                         : stream !== "live" ? "Đang chờ hình ảnh…"
                         : phase === "PREVIEW" ? previewHint || "Đã sẵn sàng chụp"
                         : guide?.error ? "Phiên đã gián đoạn. Vui lòng mở lại camera."
-                        : mirrorInstruction(guide?.instruction || "Nhìn thẳng vào camera")}
+                        : (reflect ? mirrorInstruction(guide?.instruction || "Nhìn thẳng vào camera") : guide?.instruction || "Nhìn thẳng vào camera")}
                     </p>
                     {phase === "ENROLLING" && <p>Còn {remainingSec} giây để hoàn tất</p>}
                     {wasAttendance && <p className="mt-2 text-xs">Camera sẽ tiếp tục chấm công khi kết thúc phiên.</p>}
@@ -892,7 +893,7 @@ function CameraEnrollModal({
                     {showAngles ? "Ẩn góc quay" : "Xem góc quay"}
                   </button>
                   {showAngles && <div className="flex justify-around">
-                    <ProtractorArc angle={-liveAngles.yaw} label="Trái / phải" size={96} />
+                    <ProtractorArc angle={reflect ? -liveAngles.yaw : liveAngles.yaw} label="Trái / phải" size={96} />
                     <ProtractorArc angle={liveAngles.pitch} label="Lên / xuống" size={96} />
                   </div>}
                 </>
@@ -946,13 +947,13 @@ function CameraEnrollModal({
 // Trang chính Tab 5: Nhân viên & Đăng ký khuôn mặt
 // ---------------------------------------------------------------------------
 export default function EmployeesPage({
-  devices,
+  devices, employees: initialEmployees,
   onRefreshShell,
 }: PageSharedProps) {
   const toast = useToast();
   const { confirm } = useConfirm();
 
-  const [employees, setEmployees] = useState<Employee[]>([]);
+  const [employees, setEmployees] = useState<Employee[]>(initialEmployees);
   const [shifts, setShifts] = useState<Shift[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
@@ -1164,12 +1165,12 @@ export default function EmployeesPage({
       {/* Bộ lọc */}
       <div className="optical-card flex flex-wrap items-center gap-3 p-3.5">
         <div className="relative min-w-[260px] flex-1">
-          <Search className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-graphite-3" />
+          <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-graphite-3" />
           <input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="Tìm theo mã NV, họ tên, phòng ban, email..."
-            className="optical-input w-full py-1.5 pl-8 text-[13px]"
+            className="optical-input optical-search w-full text-[13px]"
           />
         </div>
 
@@ -1210,7 +1211,7 @@ export default function EmployeesPage({
 
       {/* Bảng nhân viên */}
       <div className="optical-card overflow-hidden">
-        {loading ? (
+        {loading && !employees.length ? (
           <div className="space-y-3 p-5">
             {[0, 1, 2, 3, 4].map((i) => (
               <SkeletonBlock key={i} className="h-14 w-full" />

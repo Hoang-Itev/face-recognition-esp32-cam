@@ -179,6 +179,7 @@ export function ReticleOverlay({
 export function ProtractorArc({
   angle,
   label = "YAW",
+  available = true,
   maxRange = 45,
   deadzone = 8,
   size = 112,
@@ -186,6 +187,7 @@ export function ProtractorArc({
   angle: number;
   label?: string;
   maxRange?: number;
+  available?: boolean;
   deadzone?: number;
   size?: number;
 }) {
@@ -204,7 +206,7 @@ export function ProtractorArc({
 
   return (
     <div className="inline-flex flex-col items-center">
-      <svg width={size} height={Math.round(size * 0.6)} viewBox="0 0 120 72" aria-label={`${label} ${angle.toFixed(1)} độ`}>
+      <svg width={size} height={Math.round(size * 0.6)} viewBox="0 0 120 72" aria-label={available ? `${label} ${angle.toFixed(1)} độ` : label}>
         {/* Cung nền 180° */}
         <path
           d={`M ${cx - r} ${cy} A ${r} ${r} 0 0 1 ${cx + r} ${cy}`}
@@ -254,8 +256,7 @@ export function ProtractorArc({
           textAnchor="middle"
           className="font-mono-num fill-graphite text-[11px] font-semibold"
         >
-          {angle >= 0 ? "+" : ""}
-          {angle.toFixed(1)}°
+          {available ? `${angle >= 0 ? "+" : ""}${angle.toFixed(1)}°` : "—"}
         </text>
       </svg>
       <span className="type-caption text-graphite-2 -mt-1">{label}</span>
@@ -631,7 +632,12 @@ export function AuthImage({
     <img
       src={resolved}
       alt={alt}
-      onError={() => setFailed(true)}
+      loading="lazy"
+      decoding="async"
+      onError={() => {
+        if (src.startsWith("https://") && resolved.startsWith("https://") && resolved !== src) setResolved(src);
+        else setFailed(true);
+      }}
       className={`object-cover ${className}`}
     />
   );

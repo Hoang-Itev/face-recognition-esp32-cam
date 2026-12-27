@@ -1,3 +1,4 @@
+import { createPortal } from "react-dom";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckCircle2,
@@ -142,6 +143,14 @@ export default function AttendancePage({
     setDockSuppressed(subTab === "logs" && selectedIds.size > 0);
     return () => setDockSuppressed(false);
   }, [subTab, selectedIds.size, setDockSuppressed]);
+
+  useEffect(() => {
+    if (!manualOpen) return;
+    const previous = document.body.style.overflow;
+    const focus = document.activeElement as HTMLElement | null;
+    document.body.style.overflow = "hidden";
+    return () => { document.body.style.overflow = previous; focus?.focus({ preventScroll: true }); };
+  }, [manualOpen]);
 
   // Phím tắt `/` focus tìm kiếm, `ESC` đóng modal
   useEffect(() => {
@@ -442,13 +451,13 @@ export default function AttendancePage({
         )}
 
         <div className="relative ml-auto min-w-[220px]">
-          <Search className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-graphite-3" />
+          <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-graphite-3" />
           <input
             ref={searchRef}
             value={searchText}
             onChange={(e) => setSearchText(e.target.value)}
             placeholder="Tìm tên, mã NV... (/)"
-            className="optical-input w-full py-1.5 pl-8 text-[13px]"
+            className="optical-input optical-search w-full text-[13px]"
           />
         </div>
 
@@ -801,14 +810,14 @@ export default function AttendancePage({
       )}
 
       {/* Modal Bổ sung chấm công tay */}
-      {manualOpen && (
+      {manualOpen && createPortal(
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-graphite/35 p-4 backdrop-blur-[2px]"
+          className="fixed inset-0 z-[80] flex items-center justify-center bg-graphite/35 p-4 backdrop-blur-[2px]"
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) setManualOpen(false);
           }}
         >
-          <form
+          <form role="dialog" aria-modal="true" aria-label="Bổ sung chấm công"
             onSubmit={submitManual}
             onKeyDown={(e) => {
               if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
@@ -816,11 +825,10 @@ export default function AttendancePage({
                 submitManual();
               }
             }}
-            className="animate-reticle-in w-full max-w-[460px] rounded-lg bg-paper-50 p-5 shadow-elev-3"
+            className="animate-reticle-in flex max-h-[calc(100dvh-2rem)] flex-col w-full max-w-[460px] rounded-lg bg-paper-50 p-5 shadow-elev-3"
           >
             <div className="flex items-center justify-between border-b border-paper-400 pb-3">
               <div>
-                <p className="type-caption text-manual">MANUAL OVERRIDE · AUDIT TRAIL</p>
                 <h3 className="type-h2 text-graphite">Bổ sung chấm công thủ công</h3>
               </div>
               <button
@@ -832,11 +840,11 @@ export default function AttendancePage({
               </button>
             </div>
 
-            <div className="mt-4 space-y-3.5">
+            <div className="mt-4 min-h-0 space-y-3.5 overflow-y-auto overscroll-contain px-1 pb-1">
               <div>
                 <label className="type-caption mb-1 block text-graphite-2">Nhân viên</label>
                 <select
-                  value={manualEmpId}
+                  autoFocus value={manualEmpId}
                   onChange={(e) => setManualEmpId(e.target.value)}
                   className="optical-input w-full py-2"
                   required
@@ -930,7 +938,7 @@ export default function AttendancePage({
               </div>
             </div>
           </form>
-        </div>
+        </div>, document.body
       )}
     </div>
   );

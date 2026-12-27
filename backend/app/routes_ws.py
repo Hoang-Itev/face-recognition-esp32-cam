@@ -121,6 +121,8 @@ class WSManager:
         self.device_modes: dict[str, str] = {}
         self.mode_epoch: dict[str, int] = {}
         self.kiosk_relayed_frames: int = 0
+        self.kiosk_owners: dict[str, str] = {}
+        self.mode_locks: dict[str, asyncio.Lock] = {}
 
     def observe_mode(self, device_id: str, mode: str) -> None:
         # IDLE sends no frames. Remember even a short pause between identical modes.
@@ -233,6 +235,17 @@ class MQTTHandler:
         self.notify_client = notify_client
         self.ws_manager = ws_manager
         self.pending_commands: dict[str, float] = {}
+        self.stop_waiters: dict[tuple[str, str], asyncio.Future] = {}
+
+    async def wait_for_stop(self, device_id: str, cmd_id: str) -> bool:
+        key = (device_id, cmd_id)
+        waiter = self.stop_waiters[key] = asyncio.get_running_loop().create_future()
+        try:
+            return await asyncio.wait_for(waiter, timeout=2.0)
+        except asyncio.TimeoutError:
+            return False
+        finally:
+            self.stop_waiters.pop(key, None)
 
     async def dispatch_command(self, device_id: str, action: str, **kwargs: Any) -> str:
         t_pub = time.perf_counter()
@@ -427,6 +440,9 @@ class MQTTHandler:
 
     async def handle_ack(self, device_id: str, payload: dict[str, Any]) -> float | None:
         cmd_id = payload.get("cmd_id")
+        waiter = self.stop_waiters.get((device_id, str(cmd_id)))
+        if waiter is not None and not waiter.done():
+            waiter.set_result(bool(payload.get("ok") and payload.get("mode") == "IDLE"))
         t_pub = self.pending_commands.pop(str(cmd_id), None) if cmd_id is not None else None
         t_iot_cmd_ms = (time.perf_counter() - t_pub) * 1000.0 if t_pub is not None else None
 
@@ -437,6 +453,9 @@ class MQTTHandler:
                 self.ws_manager.observe_mode(device_id, m_up)
                 async with self.db_pool.acquire() as conn:
                     await conn.execute("UPDATE devices SET mode = $2 WHERE device_id = $1;", device_id, m_up)
+                await self.ws_manager.broadcast_dashboard(
+                    "DEVICE_STATUS", {"device_id": device_id, "mode": m_up}
+                )
             if payload.get("flash_level") is not None:
                 async with self.db_pool.acquire() as conn:
                     await conn.execute(
@@ -561,6 +580,9 @@ async def ws_camera(ws: WebSocket, device_id: str) -> None:
                         if mode != ws_manager.device_modes.get(device_id) or epoch != ws_manager.mode_epoch.get(device_id, 0):
                             continue
                         boxes = result.get("boxes", [])
+                        if mode == "LIVE_PREVIEW" and device_id in enroll_mgr.previews:
+                            for box in boxes:
+                                box.pop("ranking", None)
                         overlay["face_count"] = result.get("face_count", len(boxes))
 
                         if mode == "ATTENDANCE":
@@ -736,6 +758,19 @@ async def ws_kiosk(ws: WebSocket, device_id: str) -> None:
         pass
     finally:
         ws_manager.disconnect_kiosk(device_id, ws)
+        # If tab close lost its keepalive POST, give grid/single WS handoffs
+        # and normal reconnects time to reattach before releasing this owner.
+        session = ws.query_params.get("kiosk_session")
+        if session and ws_manager.kiosk_owners.get(device_id) == session:
+            await asyncio.sleep(4)
+            async with ws_manager.mode_locks.setdefault(device_id, asyncio.Lock()):
+                if any(client.query_params.get("kiosk_session") == session
+                       for client in ws_manager._kiosk_clients.get(device_id, ())):
+                    return
+                mgr = ws.app.state.enroll_manager
+                if (ws_manager.kiosk_owners.get(device_id) == session
+                        and not mgr.get_session(device_id) and device_id not in mgr.previews):
+                    await mgr.set_mode(device_id, "IDLE")
 
 
 @router.websocket("/ws/dashboard")

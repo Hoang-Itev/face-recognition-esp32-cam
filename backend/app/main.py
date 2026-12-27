@@ -20,7 +20,7 @@ from app.ai_pipeline import AttendancePipeline
 from app.telegram_delivery import run_delivery
 from app.cloud import get_mqtt, get_notifier, get_queue, get_storage
 from app.config import get_config, get_default_settings
-from app.db import close_db_pool, create_db_pool, get_all_settings, search_best_embedding
+from app.db import close_db_pool, create_db_pool, get_all_settings, search_best_embedding, search_preview_embedding
 from app.routes_api import AttendanceService, EnrollManager, internal_router, router as api_router
 from app.routes_ws import MQTTHandler, WSManager, router as ws_router
 
@@ -245,12 +245,12 @@ def create_app(
         if bundle is None or not hasattr(bundle, "detector"):
             return None
 
-        def _sync_match(vec: np.ndarray) -> dict[str, Any] | None:
+        def _sync_match(vec: np.ndarray, search=search_best_embedding) -> dict[str, Any] | None:
             loop = app.state.event_loop
             if loop is None or app.state.db_pool is None:
                 return None
             fut = asyncio.run_coroutine_threadsafe(
-                search_best_embedding(app.state.db_pool, vec),
+                search(app.state.db_pool, vec),
                 loop,
             )
             return fut.result(timeout=5.0)
@@ -269,6 +269,7 @@ def create_app(
             recog_model=bundle.recog_model,
             spoof_model=spoof_proxy,
             match_fn=_sync_match,
+            preview_match_fn=lambda vec: _sync_match(vec, search_preview_embedding),
             settings_getter=lambda: app.state.settings_cache,
         )
         app.state.pipelines[device_id] = pipe

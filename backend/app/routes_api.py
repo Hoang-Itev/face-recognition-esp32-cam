@@ -347,6 +347,7 @@ class EnrollManager:
             async with self._db_pool.acquire() as conn:
                 await conn.execute("UPDATE devices SET mode = $2 WHERE device_id = $1;", device_id, mode)
         if self._ws_manager is not None:
+            self._ws_manager.kiosk_owners.pop(device_id, None)
             self._ws_manager.observe_mode(device_id, mode)
         if self._mqtt_handler is not None:
             await self._mqtt_handler.dispatch_command(device_id, "SET_MODE", mode=mode)
@@ -1562,27 +1563,43 @@ async def send_device_command(
     mqtt_handler = request.app.state.mqtt_handler
     ws_manager = request.app.state.ws_manager
 
-    mgr = request.app.state.enroll_manager
-    if body.mode and (mgr.get_session(code) or code in mgr.previews):
-        raise HTTPException(409, "Camera đang đăng ký khuôn mặt. Hãy kết thúc phiên trước.")
-    kwargs: dict[str, Any] = {}
-    action = "SET_FLASH" if body.action == "FLASH" else body.action
-    if body.mode is not None:
-        kwargs["mode"] = body.mode
-        ws_manager.observe_mode(code, body.mode)
-        async with pool.acquire() as conn:
-            await conn.execute("UPDATE devices SET mode = $2 WHERE id = $1;", dev["id"], body.mode)
-    if body.preview_submode is not None:
-        ws_manager.preview_submodes[code] = body.preview_submode
-    if body.flash_level is not None:
-        kwargs["flash_level"] = body.flash_level
-        async with pool.acquire() as conn:
-            await conn.execute(
-                "UPDATE devices SET flash_level = $2 WHERE id = $1;", dev["id"], body.flash_level
-            )
+    # Compare session and publish under the same lock so an old tab cannot
+    # stop a different controller. Do not hold this lock while waiting for ACK.
+    async with ws_manager.mode_locks.setdefault(code, asyncio.Lock()):
+        mgr = request.app.state.enroll_manager
+        if body.release:
+            if not body.kiosk_session or body.action != "SET_MODE" or body.mode != "IDLE":
+                raise HTTPException(400, "Lệnh dừng phiên không hợp lệ")
+            if ws_manager.kiosk_owners.get(code) != body.kiosk_session:
+                return {"device_id": code, "released": False}
+        if body.mode and (mgr.get_session(code) or code in mgr.previews):
+            raise HTTPException(409, "Camera đang đăng ký khuôn mặt. Hãy kết thúc phiên trước.")
+        kwargs: dict[str, Any] = {}
+        action = "SET_FLASH" if body.action == "FLASH" else body.action
+        if body.mode is not None:
+            kwargs["mode"] = body.mode
+            ws_manager.observe_mode(code, body.mode)
+            async with pool.acquire() as conn:
+                await conn.execute("UPDATE devices SET mode = $2 WHERE id = $1;", dev["id"], body.mode)
+        if body.preview_submode is not None:
+            ws_manager.preview_submodes[code] = body.preview_submode
+        if body.flash_level is not None:
+            kwargs["flash_level"] = body.flash_level
+            async with pool.acquire() as conn:
+                await conn.execute(
+                    "UPDATE devices SET flash_level = $2 WHERE id = $1;", dev["id"], body.flash_level
+                )
 
-    cmd_id = await mqtt_handler.dispatch_command(code, action, **kwargs)
-    return {"cmd_id": cmd_id, "device_id": code, "action": action, **kwargs}
+        cmd_id = await mqtt_handler.dispatch_command(code, action, **kwargs)
+        if action == "SET_MODE" and body.mode:
+            if body.kiosk_session and body.mode in {"LIVE_PREVIEW", "ATTENDANCE"}:
+                ws_manager.kiosk_owners[code] = body.kiosk_session
+            else:
+                ws_manager.kiosk_owners.pop(code, None)
+    result = {"cmd_id": cmd_id, "device_id": code, "action": action, **kwargs}
+    if body.kiosk_session and body.mode == "IDLE":
+        result["confirmed"] = await mqtt_handler.wait_for_stop(code, cmd_id)
+    return result
 
 
 @router.post("/devices/{device_id}/snapshot")

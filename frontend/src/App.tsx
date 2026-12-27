@@ -181,6 +181,9 @@ function StudioShell({
     const toast = useToast();
     const [activeTab, setActiveTab] = useState<TabKey>("dashboard");
     const [devices, setDevices] = useState<Device[]>([]);
+    const onKioskMode = useCallback((id: string, mode: Device["mode"]) => {
+        setDevices(prev => prev.map(d => d.device_id === id ? { ...d, mode } : d));
+    }, []);
     const [employees, setEmployees] = useState<Employee[]>([]);
     const [openViolationsCount, setOpenViolationsCount] = useState(0);
     const [selectedCameraId, setSelectedCameraId] = useState<string>("");
@@ -546,7 +549,7 @@ function StudioShell({
                         </div>
                         <button
                             type="button"
-                            onClick={onLogout}
+                            onClick={() => { window.dispatchEvent(new Event("kiosk:leave")); onLogout(); }}
                             title="Đăng xuất"
                             className="flex h-7 w-7 items-center justify-center rounded-sm text-graphite-2 hover:bg-paper-300 hover:text-danger"
                         >
@@ -559,7 +562,7 @@ function StudioShell({
             {/* Nội dung chính — chừa padding-bottom 104px để không bị Floating Dock đè */}
             <main className="mx-auto max-w-[1440px] px-6 pb-28 pt-5">
                 {activeTab === "dashboard" && <DashboardPage {...sharedProps} />}
-                {activeTab === "kiosk" && <KioskPage {...sharedProps} />}
+                {activeTab === "kiosk" && <KioskPage {...sharedProps} onMode={onKioskMode} />}
                 {activeTab === "attendance" && <AttendancePage {...sharedProps} />}
                 {activeTab === "violations" && (
                     <ViolationsPage

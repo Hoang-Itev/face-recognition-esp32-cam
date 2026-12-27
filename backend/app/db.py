@@ -137,6 +137,30 @@ async def _load_active_protected_candidates(
     return candidates
 
 
+async def search_preview_embedding(pool: asyncpg.Pool, query_vec: np.ndarray) -> dict[str, Any] | None:
+    """One query per face, same as top-1. Never include keys or templates in the response."""
+    ranking: list[dict[str, Any]] = []
+    if get_config().polyprotect_enabled:
+        hit = match_1_to_n(query_vec, await _load_active_protected_candidates(pool), ranking=ranking)
+        if hit is None:
+            return None
+        return {**hit, "ranking": ranking}
+
+    rows = await pool.fetch("""
+        SELECT e.id AS employee_id, e.full_name,
+               MAX(1 - (fe.embedding <=> $1))::FLOAT8 AS score
+        FROM face_embeddings fe JOIN employees e ON e.id = fe.employee_id
+        WHERE e.is_active = TRUE
+        GROUP BY e.id, e.full_name
+        ORDER BY score DESC NULLS LAST, e.id LIMIT 3
+    """, _to_vec_list(query_vec))
+    if not rows:
+        return None
+    ranking = [{"employee_id": str(r["employee_id"]), "name": r["full_name"],
+                "score": round(float(r["score"]), 5)} for r in rows]
+    return {**dict(rows[0]), "ranking": ranking}
+
+
 async def search_best_embedding(
     pool: asyncpg.Pool,
     query_vec: list[float] | np.ndarray,

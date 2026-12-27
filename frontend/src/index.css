@@ -175,6 +175,7 @@
   transition: border-color var(--dur-fast) var(--ease-std),
     background-color var(--dur-fast) var(--ease-std);
 }
+.optical-input.optical-search { padding-left: 2.25rem; }
 .optical-input:hover:not(:disabled) {
   border-color: var(--paper-500);
 }
@@ -341,4 +342,20 @@ input[type="range"].optical-slider::-webkit-slider-thumb:hover {
 }
 ::-webkit-scrollbar-thumb:hover {
   background: var(--paper-500);
+}
+/* Keep the sensor viewport and controls stationary across all kiosk modes. */
+.kiosk-stage {
+  --frame: min(712px, max(352px, calc(100dvh - 288px)), calc(75vw - 282px));
+  display: grid;
+  grid-template-columns: calc(var(--frame) * 4 / 3) 306px;
+  grid-template-rows: var(--frame);
+  gap: 16px;
+  justify-content: center;
+  width: 100%;
+}
+.kiosk-panel { display: flex; flex-direction: column; overflow: hidden; }
+@media (max-width: 900px) {
+  .kiosk-stage { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto; max-width: 680px; }
+  .kiosk-panel { height: 428px; }
+  .kiosk-video { width: 100%; aspect-ratio: 4/3; }
 }

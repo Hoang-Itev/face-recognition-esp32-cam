@@ -182,6 +182,8 @@ class DeviceUpdate(BaseModel):
 
 
 class DeviceCommandRequest(BaseModel):
+    kiosk_session: str | None = Field(default=None, min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    release: bool = False
     mode: DeviceMode | None = None
     preview_submode: PreviewSubMode | None = None
     flash_level: int | None = Field(default=None, ge=0, le=255)

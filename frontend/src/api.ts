@@ -492,7 +492,30 @@ async function requestBlob(path: string): Promise<Blob> {
 // Cache ObjectURL cho ảnh local có JWT (/api/v1/media/...)
 const mediaBlobCache = new Map<string, string>();
 
+// Reuse the same signed URL briefly so the browser can reuse a decoded photo
+// on tab changes. Only the signature changes for these immutable object keys.
+const signedPhotos = new Map<string, {url: string; until: number}>();
+
+function photoUrl(raw: string): string {
+  if (!raw.startsWith("https://")) return raw;
+  const url = new URL(raw);
+  if (!url.hostname.endsWith(".amazonaws.com") || !url.searchParams.has("X-Amz-Signature")) return raw;
+  const now = Date.now();
+  const key = url.origin + url.pathname + "|" + (url.searchParams.get("versionId") || "");
+  const cached = signedPhotos.get(key);
+  if (cached && now < cached.until) return cached.url;
+  const time = url.searchParams.get("X-Amz-Date") || "";
+  const stamp = Date.parse(time.replace(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/, "$1-$2-$3T$4:$5:$6Z"));
+  const expires = stamp + Number(url.searchParams.get("X-Amz-Expires")) * 1000;
+  if (expires > now + 15000) {
+    if (signedPhotos.size >= 256) signedPhotos.delete(signedPhotos.keys().next().value!);
+    signedPhotos.set(key, {url: raw, until: Math.min(now+60000, expires-15000)});
+  }
+  return raw;
+}
+
 export function clearMediaCache(): void {
+  signedPhotos.clear();
   for (const url of mediaBlobCache.values()) {
     URL.revokeObjectURL(url);
   }
@@ -503,7 +526,7 @@ export async function resolveAuthImageUrl(rawUrl: string): Promise<string> {
   if (!rawUrl) return "";
   // S3 Presigned URL hoặc data URL dùng trực tiếp
   if (rawUrl.startsWith("http://") || rawUrl.startsWith("https://") || rawUrl.startsWith("data:") || rawUrl.startsWith("blob:")) {
-    if (!rawUrl.includes("/api/v1/media/")) return rawUrl;
+    if (!rawUrl.includes("/api/v1/media/")) return photoUrl(rawUrl);
   }
   const cached = mediaBlobCache.get(rawUrl);
   if (cached) return cached;
@@ -619,12 +642,14 @@ export const api = {
       action: "SET_MODE" | "SET_FLASH" | "SNAPSHOT" | "REBOOT";
       mode?: DeviceMode;
       preview_submode?: PreviewSubMode;
+      kiosk_session?: string;
+      release?: boolean;
       flash_level?: number;
     }
   ) =>
-    request<{ cmd_id: string; device_id: string; action: string; mode?: DeviceMode; flash_level?: number }>(
+    request<{ cmd_id: string; device_id: string; action: string; mode?: DeviceMode; flash_level?: number; confirmed?: boolean; released?: boolean }>(
       `/api/v1/devices/${encodeURIComponent(deviceRef)}/command`,
-      { method: "POST", body: JSON.stringify(body) }
+      { method: "POST", keepalive: !!body.release, body: JSON.stringify(body) }
     ),
   getDeviceSnapshotBlob: (deviceId: string) =>
     requestBlob(`/api/v1/devices/${encodeURIComponent(deviceId)}/snapshot`),

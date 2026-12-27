@@ -239,12 +239,16 @@ class AttendancePipeline:
         spoof_model: Any = None,
         match_fn: Callable[[np.ndarray], dict[str, Any] | None] | None = None,
         settings_getter: Callable[[], dict[str, Any]] | None = None,
+        preview_match_fn: Callable[[np.ndarray], dict[str, Any] | None] | None = None,
     ):
         self.detector = detector
         self.landmark_model = landmark_model
         self.recog_model = recog_model
         self.spoof_model = spoof_model
         self.match_fn = match_fn
+        self.preview_match_fn = preview_match_fn or match_fn
+        self._preview_tracks: dict[str, dict[int, tuple[Any, float]]] = {}
+        self._preview_next: dict[str, int] = {}
         self.settings_getter = settings_getter or get_default_settings
 
         self._next_track_id = 1
@@ -255,6 +259,8 @@ class AttendancePipeline:
     def reset_device(self, device_id: str) -> None:
         """Xóa toàn bộ track đang theo dõi của 1 camera (gọi khi đổi chế độ)."""
         self._tracks_by_device.pop(device_id, None)
+        self._preview_tracks.pop(device_id, None)
+        self._preview_next.pop(device_id, None)
 
     def _get_settings(self) -> dict[str, Any]:
         defaults = get_default_settings()
@@ -401,11 +407,29 @@ class AttendancePipeline:
         track.landmarks = None
         track.frontal_buffer.clear()
 
+    def _preview_ids(self, device_id: str, boxes: list, now: float) -> list[int]:
+        # Keep short-lived preview tracks independent from attendance challenges.
+        tracks = {k: v for k, v in self._preview_tracks.get(device_id, {}).items() if now-v[1] < 0.8}
+        pairs = [(_compute_iou(prev, box), tid, i)
+                 for tid, (prev, _) in tracks.items() for i, box in enumerate(boxes)]
+        ids = [0] * len(boxes)
+        for iou, tid, i in sorted(pairs, reverse=True):
+            if iou >= IOU_MATCH_THRESHOLD and not ids[i] and tid not in ids:
+                ids[i] = tid
+        for i, box in enumerate(boxes):
+            if not ids[i]:
+                ids[i] = self._preview_next.get(device_id, 1)
+                self._preview_next[device_id] = ids[i] + 1
+            tracks[ids[i]] = (box, now)
+        self._preview_tracks[device_id] = tracks
+        return ids
+
     def _process_live_preview(
         self,
         frame_bgr: np.ndarray,
         preview_submode: str,
         settings: dict[str, Any],
+        device_id: str, now: float,
         include_landmarks_in_spoof: bool = False,
     ) -> dict[str, Any]:
         min_face_px = int(settings.get("min_face_px", 70))
@@ -419,11 +443,12 @@ class AttendancePipeline:
         valid_bboxes = self._filter_faces(raw_faces, min_face_px)
         valid_bboxes.sort(key=_bbox_area, reverse=True)
         selected = valid_bboxes[:max_faces]
+        ids = self._preview_ids(device_id, selected, now)
 
         boxes: list[dict[str, Any]] = []
         if preview_submode == "SPOOF_TEST":
             # Mặc định cô lập tuyệt đối (pytest); chỉ chạy thêm landmark khi Kiosk WS bật
-            for idx, bbox in enumerate(selected, start=1):
+            for idx, bbox in zip(ids, selected):
                 crop_27x = crop_face_with_scale(frame_bgr, bbox, scale=2.7)
                 score = float(self.spoof_model.infer(crop_27x)) if self.spoof_model is not None else 0.0
                 if score >= spoof_real_th:
@@ -469,7 +494,7 @@ class AttendancePipeline:
                 boxes.append(box_item)
         else:
             # RECOG_TEST: chạy Detector + RTMPose + MobileFaceNet + match (không Spoof, không DB)
-            for idx, bbox in enumerate(selected, start=1):
+            for idx, bbox in zip(ids, selected):
                 lmk = self.landmark_model.infer(frame_bgr, bbox)
                 yaw = float(lmk["yaw"])
                 pitch = float(lmk["pitch"])
@@ -479,7 +504,7 @@ class AttendancePipeline:
                 if norm > 1e-12:
                     vec = vec / norm
 
-                match = self.match_fn(vec) if self.match_fn is not None else None
+                match = self.preview_match_fn(vec) if self.preview_match_fn is not None else None
                 score = float(match.get("score", 0.0)) if match is not None else None
                 is_hit = match is not None and score is not None and score >= match_threshold
                 emp_id = match.get("employee_id") if is_hit else None
@@ -496,6 +521,8 @@ class AttendancePipeline:
                         "employee_id": emp_id,
                         "employee_name": emp_name,
                         "match_score": score,
+                        "ranking": match.get("ranking", []) if match else [],
+                        "match_threshold": match_threshold,
                         "spoof_score": None,
                         "spoof_label": None,
                         "yaw": yaw,
@@ -525,6 +552,7 @@ class AttendancePipeline:
                 frame_bgr,
                 preview_submode,
                 settings,
+                device_id=device_id, now=ts,
                 include_landmarks_in_spoof=include_landmarks_in_spoof,
             )
 

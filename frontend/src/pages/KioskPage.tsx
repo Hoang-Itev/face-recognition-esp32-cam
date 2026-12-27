@@ -1,3 +1,4 @@
+import { useKioskSession, ModeUpdate } from "../kioskSession";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Camera,
@@ -22,7 +23,7 @@ import {
   parseKioskBinaryPacket,
 } from "../api";
 import {
-  ApertureIris,
+  ApertureIris, AuthImage,
   NeedleGauge,
   OpticalEmptyState,
   ProtractorArc,
@@ -32,7 +33,7 @@ import {
   useToast,
 } from "../optical";
 import type { PageSharedProps } from "../App";
-import { drawMirrorFrame, mirrorInstruction } from "../cameraMirror";
+import { drawMirrorFrame, mirrorInstruction, reflectCamera, reverseCamera } from "../cameraMirror";
 
 // ---------------------------------------------------------------------------
 // Cấu hình mũi tên 360° co giãn & làm mượt góc quay đầu
@@ -60,6 +61,8 @@ const DIR_LABEL_VI: Record<ArrowDir, string> = {
 };
 
 interface KioskBoxEx {
+  ranking?: {employee_id: string; name: string; score: number}[];
+  match_threshold?: number;
   track_id?: number;
   bbox: [number, number, number, number];
   state?: string;
@@ -501,7 +504,7 @@ const MODE_LABEL: Record<DeviceMode, string> = {
   IDLE: "Tạm dừng", LIVE_PREVIEW: "Xem thử", ATTENDANCE: "Chấm công", ENROLL: "Đăng ký",
 };
 
-function resultText(ov: KioskOverlay, b: KioskBoxEx) {
+function resultText(ov: KioskOverlay, b: KioskBoxEx, reflect: boolean) {
   if (ov.mode === "LIVE_PREVIEW") {
     if (ov.preview_submode === "SPOOF_TEST") {
       const kind = normalizeSpoofLabel(b.spoof_label);
@@ -511,21 +514,22 @@ function resultText(ov: KioskOverlay, b: KioskBoxEx) {
   }
   if (b.outcome === "ACTIVE_LIVENESS_FAILED") return "Hết thời gian. Thử lại sau 3 giây";
   if (b.outcome === "UNKNOWN_FACE") return "Chưa nhận ra. Vui lòng thử lại";
-  return b.message || mirrorInstruction(b.instruction || "") || b.employee_name || "";
+  return b.message || (reflect ? mirrorInstruction(b.instruction || "") : b.instruction) || b.employee_name || "";
 }
 
 // Keep labels on the image coordinates in both layouts, including letterboxed video.
-function drawLabels(ctx: CanvasRenderingContext2D, ov: KioskOverlay, w: number, h: number) {
+function drawLabels(ctx: CanvasRenderingContext2D, ov: KioskOverlay, w: number, h: number, reflect: boolean) {
   ctx.resetTransform(); // Keep text readable and align each label with its reflected face.
   const used: number[][] = [];
   ctx.font = '700 16px "Plus Jakarta Sans", sans-serif';
   for (const box of ov.boxes) {
     const b = asBoxEx(box);
-    const text = resultText(ov, b);
+    const prefix = ov.mode === "LIVE_PREVIEW" && b.track_id ? faceTag(b.track_id) + " · " : "";
+    const text = prefix + resultText(ov, b, reflect);
     if (!text) continue;
     const [left, top, right, bottom] = b.bbox;
     const width = Math.min(w - 8, ctx.measureText(text).width + 22);
-    const x = Math.max(4, Math.min(w - width - 4, w - (left + right + width)/2));
+    const x = Math.max(4, Math.min(w - width - 4, (reflect ? w - (left + right)/2 : (left + right)/2) - width/2));
     const y = [bottom + 5, top - 35, h - 38, h - 72, h - 106, 48].find(y =>
       y >= 4 && y + 30 < h && !used.some(([x0, y0, x1]) => x < x1 && x + width > x0 && Math.abs(y0-y) < 32)
     ) ?? Math.max(4, Math.min(bottom, h - 34));
@@ -561,21 +565,114 @@ function useFreshStream(id: string, active: boolean, clear: () => void) {
   return {lost, markFrame};
 }
 
+function faceTag(id?: number) {
+  return "#" + String(id ?? 1).padStart(2, "0");
+}
+
+function KioskPanel({device, mode, overlay, reflect, onReverse, employees, selected, select}: {
+  device: PageSharedProps["devices"][number];
+  employees: PageSharedProps["employees"];
+  mode: DeviceMode;
+  overlay: KioskOverlay | null;
+  reflect: boolean;
+  onReverse: () => void;
+  selected: number | null;
+  select: (id: number) => void;
+}) {
+  const avatars = useMemo(() => new Map(employees.map(e => [e.id, e.avatar_url])), [employees]);
+  const boxes = (overlay?.boxes || []).map(asBoxEx).sort((a,b) => (a.track_id ?? 0) - (b.track_id ?? 0));
+  const active = boxes.find(b => b.track_id === selected) ?? boxes[0];
+  const spoof = overlay?.preview_submode === "SPOOF_TEST";
+  const preview = mode === "LIVE_PREVIEW";
+  const yaw = active?.yaw, pitch = active?.pitch;
+  const threshold = active?.match_threshold;
+  return (
+    <aside className="optical-card kiosk-panel min-w-0 text-graphite" aria-label="Thông tin camera">
+      <header className="flex items-center justify-between gap-2 border-b border-paper-400/60 px-4 py-3">
+        <span className="type-caption">{preview ? "Góc khuôn mặt" : "Thiết bị"}</span>
+        <span className="font-mono-num text-xs">{preview && active ? faceTag(active.track_id) : device.device_id}</span>
+      </header>
+      {preview ? <>
+        <div className="flex justify-evenly py-2">
+          <ProtractorArc angle={(yaw ?? 0) * (reflect ? -1 : 1)} available={yaw != null} label="Yaw · Trái / phải" size={108} />
+          <ProtractorArc angle={pitch ?? 0} available={pitch != null} label="Pitch · Lên / xuống" size={108} />
+        </div>
+        <div className="flex flex-wrap justify-between gap-1 border-y border-paper-400/60 bg-paper-200 px-3 py-2 text-[11px] font-semibold">
+          <span>{spoof ? "Kiểm tra người thật" : "Top 3 · Cosine"}</span>
+          {!spoof && threshold != null && <span>Ngưỡng {threshold.toFixed(3)}</span>}
+        </div>
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-2">
+          {!active && <p className="p-3 text-center text-sm text-graphite-2">{!overlay || overlay.preparing ? "Đang nhận hình ảnh…" :
+            overlay.face_count ? "Tiến gần camera hơn" : "Đưa khuôn mặt vào khung hình"}</p>}
+          {boxes.map(b => {
+            const score = getSpoofScore(b);
+            return <button type="button" key={b.track_id} aria-pressed={b === active}
+              onClick={() => select(b.track_id ?? 1)}
+              className={`mb-1 block w-full rounded-sm border px-2 py-1.5 text-left text-xs last:mb-0 ${b === active ? "border-accent bg-accent-soft" : "border-paper-400 hover:bg-paper-200"}`}>
+              <span className="flex items-center gap-2 font-semibold">
+                <span className="font-mono-num text-accent">{faceTag(b.track_id)}</span>
+                <span className="truncate">{spoof ? resultText(overlay!, b, reflect) : b.employee_name || "Chưa nhận diện"}</span>
+                {spoof && score != null && <span className="ml-auto font-mono-num">{score.toFixed(3)}</span>}
+              </span>
+              {!spoof && !b.ranking?.length && <span className="mt-1 block text-graphite-2">Chưa có mẫu để so khớp</span>}
+              {!spoof && b.ranking?.map((item, index) => {
+                const photo = avatars.get(item.employee_id);
+                return <span key={item.employee_id} className="mt-1 flex items-center gap-1.5">
+                  <span className="w-3 text-graphite-3">{index+1}</span>
+                  {photo && <AuthImage src={photo} alt="" fallbackText={item.name} className="h-4 w-4 rounded-full object-cover" />}
+                  <span className="min-w-0 flex-1 truncate" title={item.name}>{item.name}</span>
+                  <span className="h-1 w-10 overflow-hidden rounded-full bg-paper-400/60">
+                    <span className={`block h-full ${index === 0 && b.employee_name ? "bg-success" : "bg-graphite-3"}`}
+                      style={{width: Math.max(0,Math.min(100,item.score*100))+"%"}} />
+                  </span>
+                  <span className="w-11 text-right font-mono-num">{item.score.toFixed(3)}</span>
+                </span>;
+              })}
+            </button>;
+          })}
+        </div>
+      </> : <div className="flex-1 px-4 py-5 text-sm">
+        <p className="text-lg font-semibold">{device.name}</p>
+        <p className="text-graphite-2">{device.location}</p>
+        <dl className="mt-5 space-y-3">
+          {[["Trạng thái", device.is_online ? MODE_LABEL[mode] : "Ngoại tuyến"],
+            ["Wi-Fi", device.wifi_rssi != null ? device.wifi_rssi+" dBm" : "—"],
+            ["Bộ nhớ trống", device.free_heap_kb != null ? device.free_heap_kb+" KB" : "—"]].map(([key,val]) =>
+              <div key={key} className="flex justify-between gap-2"><dt className="text-graphite-2">{key}</dt><dd>{val}</dd></div>)}
+        </dl>
+        <p className="mt-6 text-xs leading-relaxed text-graphite-2">
+          {mode === "IDLE" ? "Xem thử để căn chỉnh và kiểm tra nhận diện. Chỉ chế độ Chấm công mới ghi nhận lượt vào, ra." :
+            "Rời Kiosk sẽ dừng camera do bạn mở trong phiên này."}
+        </p>
+      </div>}
+      <footer className="flex items-center justify-between gap-2 border-t border-paper-400/60 px-3 py-2 text-xs">
+        <span>{reflect ? "Gương" : "Gương · Đã đảo nguồn"}</span>
+        <button type="button" className="font-semibold underline underline-offset-2" onClick={onReverse}
+          title="Nếu giơ tay phải mà ảnh ở bên trái, bấm để đổi chiều riêng camera này trên trình duyệt này">Đảo trái / phải</button>
+      </footer>
+    </aside>
+  );
+}
+
 /** Ô camera độc lập dùng trong chế độ xem lưới nhiều camera cùng lúc */
 function KioskGridTile({
   device,
   onExpand,
-  onRefreshShell,
+  session,
 }: {
   device: PageSharedProps["devices"][number];
   onExpand: () => void;
-  onRefreshShell: () => Promise<void>;
+  session: ReturnType<typeof useKioskSession>;
 }) {
   const toast = useToast();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const frameSizeRef = useRef({ w: 640, h: 480 });
   const poseSmoothRef = useRef(new Map<string, PoseSmoothState>());
-  const [overlay, setOverlay] = useState<KioskOverlay | null>(null);
+  const [rawOverlay, setOverlay] = useState<KioskOverlay | null>(null);
+  const overlay = rawOverlay?.mode === device.mode && device.is_online ? rawOverlay : null;
+  useEffect(() => { if (device.mode === "IDLE" || !device.is_online) setOverlay(null); }, [device.mode, device.is_online]);
+  const reflect = reflectCamera(device.device_id);
+  const stopping = session.stopping.includes(device.device_id);
   const [wsStatus, setWsStatus] = useState<"connecting" | "open" | "closed">("closed");
   const [sending, setSending] = useState(false);
   const {lost, markFrame} = useFreshStream(device.device_id, device.mode !== "IDLE" || !!overlay, () => setOverlay(null));
@@ -599,7 +696,7 @@ function KioskGridTile({
       canvas.height = h;
     }
     frameSizeRef.current = { w, h };
-    drawMirrorFrame(ctx, bitmap, w, h);
+    drawMirrorFrame(ctx, bitmap, w, h, reflect);
     bitmap.close();
 
     const nowMs = performance.now();
@@ -632,8 +729,8 @@ function KioskGridTile({
       }
 
     }
-    drawLabels(ctx, ov, w, h);
-  }, []);
+    drawLabels(ctx, ov, w, h, reflect);
+  }, [reflect]);
 
   useEffect(() => {
     let disposed = false;
@@ -645,17 +742,19 @@ function KioskGridTile({
     const connect = () => {
       if (disposed) return;
       setWsStatus("connecting");
-      ws = new WebSocket(buildWsUrl(`/ws/kiosk/${encodeURIComponent(device.device_id)}`));
+      ws = new WebSocket(buildWsUrl(`/ws/kiosk/${encodeURIComponent(device.device_id)}?kiosk_session=${session.id}`));
       ws.binaryType = "arraybuffer";
       ws.onopen = () => setWsStatus("open");
+      let decoded = 0, incoming = 0;
       ws.onmessage = async (ev) => {
+        const ticket = ++incoming;
         if (!(ev.data instanceof ArrayBuffer)) return;
         const parsed = parseKioskBinaryPacket(ev.data);
         if (!parsed) return;
 
         try {
           const bmp = await createImageBitmap(parsed.jpegBlob);
-          if (!disposed) { markFrame(); setOverlay(parsed.overlay); drawFrame(bmp, parsed.overlay); }
+          if (!disposed && ws?.readyState === WebSocket.OPEN && ticket > decoded && !document.hidden) { decoded = ticket; markFrame(); setOverlay(parsed.overlay); drawFrame(bmp, parsed.overlay); }
           else bmp.close();
         } catch {
           // bỏ qua frame lỗi
@@ -684,9 +783,8 @@ function KioskGridTile({
   const quickMode = async (mode: DeviceMode) => {
     setSending(true);
     try {
-      await api.sendDeviceCommand(device.device_id, { action: "SET_MODE", mode });
       setOverlay(null);
-      await onRefreshShell();
+      await session.setMode(device.device_id, mode);
     } catch (err) {
       toast.push("error", "Đổi chế độ thất bại", err instanceof ApiError ? err.message : undefined);
     } finally {
@@ -718,7 +816,7 @@ function KioskGridTile({
             <button
               key={item.mode}
               type="button"
-              disabled={sending || !device.is_online}
+              disabled={sending || stopping || !device.is_online}
               onClick={() => quickMode(item.mode)}
               className={`rounded-xs px-2 py-0.5 font-mono-num text-[10px] font-bold transition-colors ${
                 currentMode === item.mode
@@ -751,7 +849,7 @@ function KioskGridTile({
           <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#141311] p-4 text-center">
             <ApertureIris size={30} spinning={isStreaming && wsStatus === "open"} className="text-paper-300" />
             <p className="mt-2 font-mono-num text-[11px] font-semibold text-paper-100">
-              {!device.is_online ? "Camera ngoại tuyến" : currentMode === "IDLE" ? "Đã tạm dừng"
+              {!device.is_online ? "Camera ngoại tuyến" : stopping ? "Đang dừng…" : currentMode === "IDLE" ? "Đã tạm dừng"
                 : lost ? "Mất hình ảnh. Chọn lại chế độ để thử lại." : "Đang kết nối camera…"}
             </p>
           </div>
@@ -771,8 +869,8 @@ export default function KioskPage({
   onSelectCamera,
   onNavigate,
   onRefreshShell,
-  setDockSuppressed,
-}: PageSharedProps) {
+  setDockSuppressed, employees, onMode,
+}: PageSharedProps & {onMode: ModeUpdate}) {
   const toast = useToast();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -789,7 +887,22 @@ export default function KioskPage({
 
   const [viewMode, setViewMode] = useState<"single" | "grid">("single");
   const [gridDeviceIds, setGridDeviceIds] = useState<string[]>([]);
-  const [overlay, setOverlay] = useState<KioskOverlay | null>(null);
+  const session = useKioskSession(viewMode === "single" ? [activeDeviceId] : gridDeviceIds, onMode);
+  const stopping = session.stopping.includes(activeDeviceId);
+  const [rawOverlay, setOverlay] = useState<KioskOverlay | null>(null);
+  const overlay = rawOverlay?.mode === selectedDevice?.mode && selectedDevice?.is_online ? rawOverlay : null;
+  const [panel, setPanel] = useState<KioskOverlay | null>(null);
+  const [selectedTrack, selectTrack] = useState<number | null>(null);
+  const [, setDirectionVersion] = useState(0);
+  const reflect = reflectCamera(activeDeviceId);
+  const direction = useRef(reflect);
+  direction.current = reflect;
+  useEffect(() => {selectTrack(null); setPanel(null);}, [activeDeviceId, viewMode]);
+  useEffect(() => {
+    if (selectedDevice?.mode === "IDLE") {
+      setOverlay(null); setPanel(null); hasFrameRef.current = false;
+    }
+  }, [selectedDevice?.mode]);
   const [submode, setSubmode] = useState<PreviewSubMode>("RECOG_TEST");
   const [wsStatus, setWsStatus] = useState<"connecting" | "open" | "closed">("closed");
   const [rttWebMs, setRttWebMs] = useState<number | null>(null);
@@ -908,7 +1021,8 @@ export default function KioskPage({
     }
     frameSizeRef.current = { w, h };
 
-    drawMirrorFrame(ctx, bitmap, w, h);
+    const reflect = direction.current;
+    drawMirrorFrame(ctx, bitmap, w, h, reflect);
     bitmap.close();
     hasFrameRef.current = true;
 
@@ -954,7 +1068,7 @@ export default function KioskPage({
       }
 
     }
-    drawLabels(ctx, ov, w, h);
+    drawLabels(ctx, ov, w, h, reflect);
     if (firstDir !== null) {
       setPrimaryArrowDir((prev) => (prev === firstDir ? prev : firstDir));
     }
@@ -975,7 +1089,7 @@ export default function KioskPage({
     const connect = () => {
       if (disposed) return;
       setWsStatus("connecting");
-      const ws = new WebSocket(buildWsUrl(`/ws/kiosk/${encodeURIComponent(activeDeviceId)}`));
+      const ws = new WebSocket(buildWsUrl(`/ws/kiosk/${encodeURIComponent(activeDeviceId)}?kiosk_session=${session.id}`));
       ws.binaryType = "arraybuffer";
       wsRef.current = ws;
 
@@ -988,7 +1102,9 @@ export default function KioskPage({
         }, 2000);
       };
 
+      let decoded = 0, incoming = 0, lastPanel = -Infinity;
       ws.onmessage = async (ev) => {
+        const ticket = ++incoming;
         if (typeof ev.data === "string") {
           try {
             const msg = JSON.parse(ev.data) as { type?: string; client_ts?: number };
@@ -1009,7 +1125,12 @@ export default function KioskPage({
           }
           try {
             const bmp = await createImageBitmap(parsed.jpegBlob);
-            if (!disposed) {
+            if (!disposed && !document.hidden && ws.readyState === WebSocket.OPEN && ticket > decoded) {
+              decoded = ticket;
+              if (performance.now() - lastPanel >= 250 || !parsed.overlay.boxes.length) {
+                setPanel(parsed.overlay);
+                lastPanel = parsed.overlay.boxes.length ? performance.now() : -Infinity;
+              }
               markFrame();
               setOverlay(parsed.overlay);
               drawFrame(bmp, parsed.overlay);
@@ -1047,15 +1168,12 @@ export default function KioskPage({
     if (!activeDeviceId) return;
     setSendingCmd(true);
     try {
-      await api.sendDeviceCommand(activeDeviceId, {
-        action: "SET_MODE",
-        mode,
-        preview_submode: mode === "LIVE_PREVIEW" ? submode : undefined,
-      });
       poseSmoothRef.current.clear();
       hasFrameRef.current = false;
       setOverlay(null);
-      await onRefreshShell();
+      setPanel(null);
+      selectTrack(null);
+      await session.setMode(activeDeviceId, mode, mode === "LIVE_PREVIEW" ? submode : undefined);
     } catch (err) {
       toast.push("error", "Đổi chế độ thất bại", err instanceof ApiError ? err.message : undefined);
     } finally {
@@ -1067,10 +1185,11 @@ export default function KioskPage({
     if (!activeDeviceId || sendingCmd || currentMode !== "LIVE_PREVIEW") return;
     setSendingCmd(true);
     try {
-      await api.sendDeviceCommand(activeDeviceId, {action: "SET_MODE", mode: "LIVE_PREVIEW", preview_submode: next});
       setSubmode(next);
+      setPanel(null);
       setOverlay(null);
       poseSmoothRef.current.clear();
+      await session.setMode(activeDeviceId, "LIVE_PREVIEW", next);
     } catch (err) {
       toast.push("error", err instanceof ApiError ? err.message : "Không chuyển được chế độ");
     } finally {
@@ -1171,11 +1290,12 @@ export default function KioskPage({
 
   const openGridMode = () => {
     if (gridDeviceIds.length === 0) {
-      const onlineIds = devices.filter((d) => d.is_online).map((d) => d.device_id);
+      const onlineIds = [activeDeviceId, ...devices.filter(d => d.is_online && d.device_id !== activeDeviceId).map(d => d.device_id)];
       setGridDeviceIds(
         onlineIds.length > 0 ? onlineIds.slice(0, 4) : devices.slice(0, 4).map((d) => d.device_id)
       );
     }
+    if (gridDeviceIds.length && !gridDeviceIds.includes(activeDeviceId)) setGridDeviceIds([activeDeviceId, ...gridDeviceIds]);
     setViewMode("grid");
   };
 
@@ -1219,7 +1339,10 @@ export default function KioskPage({
 
           <button
             type="button"
-            onClick={() => setViewMode("single")}
+            onClick={() => {
+              if (!gridDeviceIds.includes(activeDeviceId) && listToShow[0]) onSelectCamera(listToShow[0].device_id);
+              setViewMode("single");
+            }}
             className="btn-secondary flex items-center gap-1.5 px-3 py-1.5 text-[12px]"
           >
             <Square className="h-3.5 w-3.5" />
@@ -1238,7 +1361,7 @@ export default function KioskPage({
             <KioskGridTile
               key={dev.device_id}
               device={dev}
-              onRefreshShell={onRefreshShell}
+              session={session}
               onExpand={() => {
                 onSelectCamera(dev.device_id);
                 setViewMode("single");
@@ -1256,7 +1379,7 @@ export default function KioskPage({
       className={`${
         isFullscreen
           ? `fixed inset-0 z-50 flex flex-col items-center justify-center bg-[#0D0C0A] p-3 ${cursorHidden ? "cursor-none" : ""}`
-          : "flex flex-col items-center space-y-2.5 animate-reticle-in"
+          : "flex flex-col items-center space-y-2.5"
       }`}
     >
       {/* Thanh điều khiển trượt xuống khi ở Fullscreen */}
@@ -1272,7 +1395,7 @@ export default function KioskPage({
             <button
               key={m}
               type="button"
-              disabled={sendingCmd || !selectedDevice?.is_online}
+              disabled={sendingCmd || stopping || !selectedDevice?.is_online}
               onClick={() => sendMode(m)}
               className={`rounded-pill px-2.5 py-1 text-[11px] font-semibold ${
                 currentMode === m ? "bg-accent text-paper-50" : "text-paper-300 hover:bg-paper-50/10"
@@ -1291,14 +1414,12 @@ export default function KioskPage({
         </div>
       )}
 
-      {/* Khung ống ngắm quang học 4:3 */}
+      <div className={isFullscreen ? "contents" : "kiosk-stage"}>
       <div
         className={`relative overflow-hidden rounded-md bg-[#0D0C0A] p-2 shadow-elev-2 ${
           isFullscreen
-            ? "aspect-[4/3] h-[94vh] max-w-[96vw]"
-            : currentMode === "LIVE_PREVIEW"
-              ? "aspect-[4/3] h-[calc(100vh-286px)] min-h-[320px] max-w-[1280px]"
-              : "aspect-[4/3] h-[calc(100vh-204px)] min-h-[380px] max-w-[1280px]"
+            ? "aspect-[4/3] h-[min(94vh,72vw)]"
+            : "kiosk-video min-w-0"
         }`}
       >
         <div className="relative h-full w-full overflow-hidden rounded-[2px] bg-[#141311]">
@@ -1307,6 +1428,15 @@ export default function KioskPage({
             width={640}
             height={480}
             aria-label={`Luồng video trực tiếp từ camera ${activeDeviceId}`}
+            onClick={event => {
+              if (currentMode !== "LIVE_PREVIEW" || !overlay) return;
+              const canvas = event.currentTarget, rect = canvas.getBoundingClientRect();
+              const scale = Math.min(rect.width/canvas.width, rect.height/canvas.height);
+              const x = canvas.width/2 + (reflect ? -1 : 1)*(event.clientX-rect.left-rect.width/2)/scale;
+              const y = canvas.height/2 + (event.clientY-rect.top-rect.height/2)/scale;
+              const hit = overlay.boxes.find(({bbox:[l,t,r,b]}) => x >= l && x <= r && y >= t && y <= b);
+              if (hit?.track_id) selectTrack(hit.track_id);
+            }}
             className="h-full w-full object-contain"
           />
 
@@ -1315,7 +1445,7 @@ export default function KioskPage({
             <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#141311] text-center">
               <ApertureIris size={42} spinning={isStreaming && wsStatus === "open"} className="text-paper-300" />
               <p className="mt-3 font-mono-num text-[13px] font-semibold tracking-wider text-paper-50">
-                {!selectedDevice?.is_online ? "Camera ngoại tuyến" : currentMode === "IDLE" ? "Camera đang tạm dừng"
+                {!selectedDevice?.is_online ? "Camera ngoại tuyến" : stopping ? "Đang dừng…" : currentMode === "IDLE" ? "Camera đang tạm dừng"
                   : lost ? "Chưa nhận được hình ảnh" : "Đang kết nối camera…"}
               </p>
               <p className="mt-1 max-w-sm text-sm text-paper-400">
@@ -1336,7 +1466,7 @@ export default function KioskPage({
 
           {/* Công tắc Sub-mode (LIVE_PREVIEW) */}
           {currentMode === "LIVE_PREVIEW" && (
-            <div className="absolute left-1/2 top-3 z-20 flex -translate-x-1/2 whitespace-nowrap items-center rounded-pill border border-paper-400/80 bg-paper-50/92 p-0.5 shadow-elev-2 backdrop-blur-md">
+            <div className="absolute left-1/2 top-3 z-20 flex -translate-x-1/2 whitespace-nowrap items-center rounded-pill border border-paper-400/80 bg-paper-50/95 p-0.5 shadow-elev-2 backdrop-blur-md">
               <button
                 type="button"
                 onClick={() => changeSubmode("RECOG_TEST")}
@@ -1375,11 +1505,19 @@ export default function KioskPage({
         </div>
       </div>
 
-      {!isFullscreen && overlay && (
-        <div className="flex flex-wrap items-center justify-between gap-2 w-full max-w-[1040px] text-xs">
+        {!isFullscreen && selectedDevice && <KioskPanel
+          device={selectedDevice} employees={employees} mode={currentMode}
+          overlay={overlay && panel?.preview_submode === overlay.preview_submode &&
+            panel?.boxes.map(b => b.track_id).join() === overlay.boxes.map(b => b.track_id).join() ? panel : overlay}
+          selected={selectedTrack} select={selectTrack} reflect={reflect}
+          onReverse={() => {reverseCamera(activeDeviceId); setDirectionVersion(v => v + 1);}}
+        />}
+      </div>
+      {!isFullscreen && (
+        <div className="flex min-h-5 flex-wrap items-center justify-between gap-2 w-full max-w-[1040px] text-xs">
           <span>{MODE_LABEL[currentMode]} · {timecode}</span>
           {diagnostics && <span className="font-mono-num">
-            {faceCount} mặt · {overlay.fps?.toFixed(1) ?? "—"} FPS · Xử lý {overlay.latency_ms?.toFixed(0) ?? "—"} ms
+            {faceCount} mặt · {overlay?.fps?.toFixed(1) ?? "—"} FPS · Xử lý {overlay?.latency_ms?.toFixed(0) ?? "—"} ms
             {primaryBox?.match_score != null && ` · Tương đồng ${primaryBox.match_score.toFixed(3)}`}
             {primarySpoofScore != null && currentMode === "LIVE_PREVIEW" && ` · Điểm người thật ${primarySpoofScore.toFixed(3)}`}
           </span>}
@@ -1402,7 +1540,7 @@ export default function KioskPage({
               aria-label="Chọn camera ESP32-CAM"
               value={activeDeviceId}
               onChange={(e) => onSelectCamera(e.target.value)}
-              className="optical-input font-mono-num py-1.5 text-[13px]"
+              className="optical-input max-w-[min(58vw,270px)] font-mono-num py-1.5 text-[13px]"
             >
               {devices.map((d) => (
                 <option key={d.device_id} value={d.device_id}>
@@ -1425,7 +1563,7 @@ export default function KioskPage({
                 <button
                   key={item.mode}
                   type="button"
-                  disabled={sendingCmd || !selectedDevice?.is_online}
+                  disabled={sendingCmd || stopping || !selectedDevice?.is_online}
                   onClick={() => sendMode(item.mode)}
                   className={`rounded-pill px-3.5 py-1.5 font-mono-num text-[11px] font-semibold transition-all duration-std ease-std ${
                     active
@@ -1579,7 +1717,7 @@ export default function KioskPage({
                 src={snapshotUrl}
                 alt={`Snapshot ${activeDeviceId}`}
                 className="mx-auto max-h-[65vh] w-auto rounded-xs"
-                style={snapshotUrl.startsWith("blob:") ? { transform: "scaleX(-1)" } : undefined}
+                style={reflect && snapshotUrl.startsWith("blob:") ? { transform: "scaleX(-1)" } : undefined}
               />
             </div>
             <div className="flex items-center justify-end gap-2 border-t border-paper-400 px-5 py-3">

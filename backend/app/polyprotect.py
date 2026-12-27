@@ -112,6 +112,7 @@ def transform_embedding(
 def match_1_to_n(
     query_vec: list[float] | np.ndarray,
     candidates: list[dict[str, Any]],
+    *, ranking: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     """
     So khớp 1:N vectorized theo khóa riêng từng nhân viên.
@@ -127,6 +128,7 @@ def match_1_to_n(
     q_arr = np.asarray(query_vec, dtype=np.float64).reshape(-1)
     best_candidate: dict[str, Any] | None = None
     best_score = -2.0
+    per_employee: dict[Any, tuple[float, str]] = {}
 
     # Gom nhóm theo (param_m, param_overlap) để xử lý vectorized an toàn kể cả khi đổi cấu hình
     groups: dict[tuple[int, int], list[dict[str, Any]]] = {}
@@ -183,12 +185,22 @@ def match_1_to_n(
 
         # Cosine Similarity cho toàn bộ mẫu đăng ký trong 1 phép einsum
         scores = np.einsum("tk,tk->t", probe_mat[item_emp_idx], stored_norm)
+        if ranking is not None:
+            # Reuse the scores from this pass. Seven poses still count as one person.
+            for item, val in zip(items, scores):
+                eid = item["employee_id"]
+                if eid not in per_employee or val > per_employee[eid][0]:
+                    per_employee[eid] = (float(val), item["full_name"])
         top_idx = int(np.argmax(scores))
         top_score = float(scores[top_idx])
 
         if top_score > best_score:
             best_score = top_score
             best_candidate = items[top_idx]
+
+    if ranking is not None:
+        for eid, (val, name) in sorted(per_employee.items(), key=lambda row: -row[1][0])[:3]:
+            ranking.append({"employee_id": str(eid), "name": name, "score": round(val, 5)})
 
     if best_candidate is None:
         return None
