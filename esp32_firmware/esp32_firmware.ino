@@ -13,8 +13,9 @@
 #ifdef USE_CLOUD_TLS
   #include <WiFiClientSecure.h>
   #include <time.h>
+  #include <sys/time.h>
+  #include <esp_netif.h>
   WiFiClientSecure mqttNetClient;
-  static bool g_ntpStarted = false;
   static bool g_timeSynced = false;
 #else
   WiFiClient mqttNetClient;
@@ -551,20 +552,151 @@ static void onMqttMessage(char* topic, byte* payload, unsigned int length) {
 }
 
 #ifdef USE_CLOUD_TLS
-static void ensureTimeSynced() {
-  if (g_timeSynced || WiFi.status() != WL_CONNECTED) return;
-  static unsigned long lastSyncAttempt = 0;
-  if (!g_ntpStarted || millis() - lastSyncAttempt >= 30000UL) {
-    lastSyncAttempt = millis();
-    LOGF("[WIFI] IP %s | DNS %s\n", WiFi.localIP().toString().c_str(), WiFi.dnsIP().toString().c_str());
-    configTime(7 * 3600, 0, "pool.ntp.org", "time.google.com");
-    g_ntpStarted = true;
-    LOGLN("[NTP] Dang dong bo thoi gian cho TLS...");
+// Keep the DHCP lease. Normally try the hotspot resolver first. On timeout
+// prefer public DNS, keeping the original resolver for restricted networks.
+static void configureTimeDNS(bool publicFirst) {
+  esp_netif_t* sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+  if (!sta) {
+    LOGLN("[DNS] Chua co WiFi STA, giu cau hinh hien tai");
+    return;
   }
-  time_t now = time(nullptr);
-  if (now > 1700000000) {
+  const IPAddress google(8, 8, 8, 8), cloudflare(1, 1, 1, 1);
+  const IPAddress primary = WiFi.dnsIP(0);
+  auto setDNS = [sta](esp_netif_dns_type_t slot, IPAddress addr) {
+    esp_netif_dns_info_t info = {};
+    info.ip.type = ESP_IPADDR_TYPE_V4;
+    info.ip.u_addr.ip4.addr = static_cast<uint32_t>(addr);
+    if (esp_netif_set_dns_info(sta, slot, &info) != ESP_OK) {
+      LOGF("[DNS] Khong dat duoc may chu %s\n", addr.toString().c_str());
+    }
+  };
+  if (publicFirst || !static_cast<uint32_t>(primary)) {
+    if (static_cast<uint32_t>(primary) && primary != google) {
+      setDNS(ESP_NETIF_DNS_BACKUP, primary);
+    }
+    setDNS(ESP_NETIF_DNS_MAIN, google);
+    setDNS(ESP_NETIF_DNS_FALLBACK, cloudflare);
+  } else {
+    // Some hotspots only supply one DNS address. Avoid an empty middle slot.
+    if (!static_cast<uint32_t>(WiFi.dnsIP(1))) {
+      setDNS(ESP_NETIF_DNS_BACKUP, primary == google ? cloudflare : google);
+    }
+    setDNS(ESP_NETIF_DNS_FALLBACK, WiFi.dnsIP(1) == google ? cloudflare : google);
+  }
+  LOGF("[DNS] Chinh %s | du phong %s\n", WiFi.dnsIP(0).toString().c_str(),
+       WiFi.dnsIP(2).toString().c_str());
+}
+
+static void startTimeAttempt(uint32_t attempt) {
+  // Each configTzTime call starts SNTP asynchronously. All names have static lifetime.
+  switch (attempt % 3) {
+    case 0:
+      LOGLN("[NTP] Dang thu time.google.com");
+      configTzTime("ICT-7", "time.google.com", "time1.google.com", "time2.google.com");
+      break;
+    case 1:
+      // Addresses from the previously tested firmware. Only a fallback, not pinned forever.
+      LOGLN("[NTP] Dang thu IPv4 truc tiep");
+      configTzTime("ICT-7", "216.239.35.0", "216.239.35.4", "216.239.35.8");
+      break;
+    default:
+      LOGLN("[NTP] Dang thu pool.ntp.org");
+      configTzTime("ICT-7", "pool.ntp.org", "0.pool.ntp.org", "1.pool.ntp.org");
+  }
+}
+
+#if ENABLE_SERIAL_DEBUG
+// USB/UART recovery only during initial clock setup. No network time-setting endpoint.
+// A round trip rejects impossible dates instead of silently normalizing them.
+static bool setVietnamTime(const char* line) {
+  if (strlen(line) != 24 || strncmp(line, "TIME ", 5) != 0) return false;
+  struct tm local = {};
+  char* end = strptime(line + 5, "%Y-%m-%d %H:%M:%S", &local);
+  if (!end || *end || local.tm_year + 1900 < 2025) return false;
+  local.tm_isdst = -1;
+  const time_t epoch = mktime(&local);
+  char normalized[20];
+  if (epoch < 0 ||
+      !strftime(normalized, sizeof(normalized), "%Y-%m-%d %H:%M:%S", &local) ||
+      strcmp(normalized, line + 5) != 0) return false;
+  const struct timeval tv = {epoch, 0};
+  return settimeofday(&tv, nullptr) == 0;
+}
+
+static void readClockFromSerial(bool enabled) {
+  static char line[25];
+  static size_t len = 0;
+  // Bound time per loop even with noisy serial input. Ignore an entire overlong line.
+  for (int n = 0; n < 64 && Serial.available(); ++n) {
+    const int c = Serial.read();
+    if (!enabled) { len = 0; continue; }
+    if (c == '\n' || c == '\r') {
+      if (!len) continue;
+      bool valid = false;
+      if (len < sizeof(line)) {
+        line[len] = '\0';
+        valid = setVietnamTime(line);
+      }
+      len = 0;
+      if (valid) {
+        LOGLN("[TIME] Da nhan gio Viet Nam tu Serial");
+        return;
+      }
+      LOGLN("[TIME] Sai gio. Nhap TIME YYYY-MM-DD HH:MM:SS va nhan Enter");
+    } else if (len < sizeof(line)) {
+      line[len++] = c > 0 && c < 128 ? (char)c : '?';
+    }
+  }
+}
+#endif
+
+static void ensureTimeSynced() {
+  static bool online = false;
+  static uint32_t attempt = 0, started = 0, lastLog = 0;
+  if (WiFi.status() != WL_CONNECTED) {
+    online = false;
+    return;
+  }
+  const uint32_t now = millis();
+  if (!online) {
+    online = true;
+    LOGF("[WIFI] IP %s | DNS DHCP %s\n", WiFi.localIP().toString().c_str(),
+         WiFi.dnsIP(0).toString().c_str());
+    configureTimeDNS(false);
+    attempt = 0;
+    started = lastLog = now;
+    if (!g_timeSynced) startTimeAttempt(attempt);
+  }
+  if (g_timeSynced) return;
+  // Reject the unset clock after a cold boot. Never bootstrap from a build date.
+  const time_t minEpoch = 1735689600; // 2025-01-01 UTC
+#if ENABLE_SERIAL_DEBUG
+  if (time(nullptr) < minEpoch) readClockFromSerial(attempt > 0);
+#endif
+  const time_t epoch = time(nullptr);
+  if (epoch >= minEpoch) {
     g_timeSynced = true;
-    LOGF("[NTP] Dong bo thanh cong (epoch=%ld)\n", (long)now);
+    struct tm local = {};
+    localtime_r(&epoch, &local);
+    char stamp[24] = {};
+    strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &local);
+    LOGF("[TIME] Gio Viet Nam %s | San sang ket noi TLS\n", stamp);
+    return;
+  }
+  const uint32_t timeout = attempt < 3 ? 15000UL : 60000UL;
+  if (now - started >= timeout) {
+    if (attempt == 0) {
+      configureTimeDNS(true);
+#if ENABLE_SERIAL_DEBUG
+      LOGLN("[TIME] Neu mang chan NTP, nhap gio Viet Nam: TIME YYYY-MM-DD HH:MM:SS (Newline)");
+#endif
+    }
+    startTimeAttempt(++attempt);
+    started = lastLog = now;
+  } else if (now - lastLog >= (attempt < 3 ? 5000UL : 15000UL)) {
+    lastLog = now;
+    LOGF("[NTP] Lan %lu, dang cho %lu giay | Kiem tra Internet va UDP 123\n",
+         (unsigned long)attempt + 1, (unsigned long)((now - started) / 1000));
   }
 }
 #endif
