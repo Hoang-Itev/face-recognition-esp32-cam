@@ -34,6 +34,7 @@ export default function AttendancePage({
   devices,
   employees,
   setDockSuppressed,
+  liveEvent,
 }: PageSharedProps) {
   const toast = useToast();
   const { confirm } = useConfirm();
@@ -47,6 +48,10 @@ export default function AttendancePage({
   const [deptFilter, setDeptFilter] = useState<string>("");
   const [searchText, setSearchText] = useState<string>("");
 
+  const [page, setPage] = useState(0);
+  const [more, setMore] = useState(false);
+  const requestId = useRef(0);
+  const pageSize = 50;
   const [logs, setLogs] = useState<AttendanceLog[]>([]);
   const [timesheets, setTimesheets] = useState<DailyTimesheet[]>([]);
   const [absents, setAbsents] = useState<AbsentEmployee[]>([]);
@@ -74,16 +79,25 @@ export default function AttendancePage({
     return Array.from(s).sort();
   }, [employees]);
 
-  const fetchData = useCallback(async () => {
-    setLoading(true);
+  const fetchData = useCallback(async (silent = false) => {
+    const id = ++requestId.current;
+    if (!fromDate || !toDate || fromDate > toDate) {
+      setLogs([]); setTimesheets([]); setAbsents([]); setMore(false); setLoading(false);
+      return;
+    }
+    if (!silent) setLoading(true);
     try {
       if (subTab === "logs") {
         const res = await api.listAttendanceLogs({
           from_date: fromDate,
           to_date: toDate,
           employee_id: empFilter || undefined,
+          camera: camFilter || undefined, search: searchText.trim() || undefined,
+          offset: pageSize * page, limit: pageSize + 1,
         });
-        setLogs(res);
+        if (id !== requestId.current) return;
+        setMore(res.length > pageSize);
+        setLogs(res.slice(0, pageSize));
       } else {
         const [ts, ab] = await Promise.all([
           api.listTimesheets({
@@ -93,19 +107,35 @@ export default function AttendancePage({
           }),
           api.listAbsent(toDate),
         ]);
+        if (id !== requestId.current) return;
         setTimesheets(ts);
         setAbsents(ab);
       }
     } catch (err) {
+      if (id !== requestId.current) return;
+      if (!silent) { setLogs([]); setTimesheets([]); setAbsents([]); setMore(false); }
       toast.push("error", "Không tải được dữ liệu chấm công", err instanceof ApiError ? err.message : undefined);
     } finally {
-      setLoading(false);
+      if (id === requestId.current) setLoading(false);
     }
-  }, [subTab, fromDate, toDate, empFilter, deptFilter, toast]);
+  }, [subTab, fromDate, toDate, empFilter, deptFilter, toast, searchText, camFilter, page]);
 
   useEffect(() => {
-    fetchData();
+    setPage(0);
+  }, [subTab, fromDate, toDate, empFilter, camFilter, searchText, deptFilter]);
+  useEffect(() => {
+    setSelectedIds(new Set());
+    void fetchData();
   }, [fetchData]);
+  useEffect(() => {
+    if (!liveEvent || !["ATTENDANCE_RECORDED","ATTENDANCE_UPDATED","SPOOF_UPDATED",
+      "VIOLATION_REVIEWED","VIOLATION_CREATED"].includes(liveEvent.event_type)) return;
+    void fetchData(true);
+  }, [liveEvent, fetchData]);
+  useEffect(() => {
+    const visible = new Set(logs.map(r => r.id));
+    setSelectedIds(ids => new Set([...ids].filter(id => visible.has(id))));
+  }, [logs]);
 
   // Bulk bar thế chỗ Floating Dock khi có dòng được chọn
   useEffect(() => {
@@ -127,42 +157,11 @@ export default function AttendancePage({
     return () => window.removeEventListener("keydown", onKey);
   }, [manualOpen]);
 
-  const filteredLogs = useMemo(() => {
-    const q = searchText.trim().toLowerCase();
-    return logs.filter((r) => {
-      if (camFilter === "__MANUAL__" && !r.is_manual) return false;
-      if (camFilter && camFilter !== "__MANUAL__" && r.device_code !== camFilter) return false;
-      if (!q) return true;
-      return `${r.full_name || ""} ${r.employee_code || ""} ${r.device_code || ""} ${r.manual_note || ""}`
-        .toLowerCase()
-        .includes(q);
-    });
-  }, [logs, camFilter, searchText]);
+  const filteredLogs = logs;
+  const visibleAbsent = absents.filter(a => (!deptFilter || deptFilter === a.department) &&
+    `${a.full_name} ${a.employee_code} ${a.department || ""} ${a.shift_name}`
+      .toLowerCase().includes(searchText.trim().toLowerCase()));
 
-  const autoScanHintById = useMemo(() => {
-    const groups = new Map<string, AttendanceLog[]>();
-    for (const r of logs) {
-      if (r.event_type !== "AUTO" || !r.is_valid) continue;
-      const key = `${r.employee_code || r.full_name || "unknown"}__${r.work_date}`;
-      const list = groups.get(key) ?? [];
-      list.push(r);
-      groups.set(key, list);
-    }
-
-    const result = new Map<string, { isCheckIn: boolean; order: number }>();
-    groups.forEach((list) => {
-      list.sort(
-        (a, b) => new Date(a.scanned_at).getTime() - new Date(b.scanned_at).getTime()
-      );
-      list.forEach((item, idx) => {
-        const order = idx + 1;
-        result.set(item.id, { isCheckIn: order % 2 === 1, order });
-      });
-    });
-    return result;
-  }, [logs]);
-
-  
   const filteredTimesheets = useMemo(() => {
     const q = searchText.trim().toLowerCase();
     if (!q) return timesheets;
@@ -190,68 +189,26 @@ export default function AttendancePage({
     }
   };
 
-  const hasBlockingCheckout = useCallback(
-    (target: AttendanceLog, ignoreIds: Set<string> = new Set()): boolean => {
-      if (!target.is_valid || target.event_type === "CHECK_OUT") return false;
-      const empKey = target.employee_code || target.full_name || "";
-      const sameDayValid = logs
-        .filter(
-          (l) =>
-            l.is_valid &&
-            !ignoreIds.has(l.id) &&
-            l.work_date === target.work_date &&
-            (l.employee_code || l.full_name || "") === empKey
-        )
-        .sort((a, b) => new Date(a.scanned_at).getTime() - new Date(b.scanned_at).getTime());
-
-      if (target.event_type === "CHECK_IN") {
-        return sameDayValid.some(
-          (l) =>
-            l.id !== target.id &&
-            (l.event_type === "CHECK_OUT" ||
-              (l.event_type === "AUTO" &&
-                new Date(l.scanned_at).getTime() > new Date(target.scanned_at).getTime()))
-        );
-      }
-
-      // Trường hợp AUTO: lần lẻ (0, 2, ...) là Check-in, chỉ được hủy khi không còn lượt hợp lệ nào sau nó
-      const idx = sameDayValid.findIndex((l) => l.id === target.id);
-      return idx >= 0 && idx % 2 === 0 && idx < sameDayValid.length - 1;
-    },
-    [logs]
-  );
+  const hasBlockingCheckout = (log: AttendanceLog) =>
+    log.day_role === "CHECK_IN" && log.has_checkout;
 
   const handleBulkValidity = async (isValid: boolean) => {
-    const ids = Array.from(selectedIds);
-    if (!ids.length) return;
-
-    // Nếu hủy hàng loạt: kiểm tra xem có Check-in nào còn giữ lại Check-out ngoài danh sách chọn không
-    if (!isValid) {
-      const selectedSet = new Set(ids);
-      const blocked = logs.find(
-        (l) => selectedSet.has(l.id) && hasBlockingCheckout(l, selectedSet)
-      );
-      if (blocked) {
-        toast.push(
-          "error",
-          "Không thể hủy Check-in khi còn Check-out",
-          `Vui lòng chọn hủy lượt Check-out ngày ${blocked.work_date} của ${blocked.full_name || blocked.employee_code} trước.`
-        );
-        return;
-      }
+    const ids = logs.filter(r => selectedIds.has(r.id) && r.is_valid !== isValid).map(r => r.id);
+    if (!ids.length) {
+      toast.push("info", "Các lượt đã chọn đều ở trạng thái này");
+      return;
     }
-
     const ok = await confirm({
       title: isValid ? `Khôi phục ${ids.length} lượt chấm công?` : `Hủy hiệu lực ${ids.length} lượt chấm công?`,
       body: isValid
-        ? "Các bản ghi được chọn sẽ được tính lại vào bảng công v_daily_timesheets."
+        ? "Các lượt được chọn sẽ được tính lại vào bảng công."
         : "Các bản ghi bị hủy sẽ bị loại khỏi bảng công động (vẫn giữ lịch sử để kiểm toán).",
       confirmLabel: isValid ? "Đánh dấu hợp lệ" : "Hủy hiệu lực",
       destructive: !isValid,
     });
     if (!ok) return;
 
-    // Khi hủy: xử lý theo thời gian giảm dần (hủy Check-out trước, Check-in sau)
+    // Khi hủy: xử lý theo thời gian giảm dần (hủy lượt ra trước, lượt vào sau)
     const orderedIds = [...ids].sort((idA, idB) => {
       const a = logs.find((x) => x.id === idA);
       const b = logs.find((x) => x.id === idB);
@@ -262,6 +219,7 @@ export default function AttendancePage({
 
     setBulkBusy(true);
     let done = 0;
+    let firstError = "";
     for (const id of orderedIds) {
       try {
         await api.updateLogValidity(id, {
@@ -269,21 +227,21 @@ export default function AttendancePage({
           manual_note: isValid ? "Duyệt hợp lệ hàng loạt" : "Hủy hiệu lực hàng loạt",
         });
         done++;
-      } catch {
-        // tiếp tục các dòng còn lại
+      } catch (err) {
+        firstError ||= err instanceof ApiError ? err.message : "Không cập nhật được một số lượt";
       }
     }
     setBulkBusy(false);
     setSelectedIds(new Set());
-    toast.push("success", `Đã cập nhật ${done}/${ids.length} bản ghi`);
+    toast.push(done === ids.length ? "success" : "warn", `Đã cập nhật ${done}/${ids.length} lượt`, firstError || undefined);
     fetchData();
   };
 
   const openManualModal = (prefillEmpId?: string, prefillDate?: string) => {
     setManualEmpId(prefillEmpId || employees[0]?.id || "");
     setManualDate(prefillDate || toDate || todayVnIso());
-    setManualTime("17:00");
-    setManualType("CHECK_OUT");
+    setManualTime(prefillEmpId ? "08:00" : "17:00");
+    setManualType(prefillEmpId ? "CHECK_IN" : "CHECK_OUT");
     setManualNote("");
     setManualOpen(true);
   };
@@ -308,7 +266,7 @@ export default function AttendancePage({
         event_type: manualType,
         manual_note: manualNote.trim(),
       });
-      toast.push("success", "Đã bổ sung chấm công tay", `Loại ${manualType} · ${manualDate} ${manualTime}`);
+      toast.push("success", "Đã bổ sung chấm công tay", `${manualType === "CHECK_IN" ? "Vào" : "Ra"} · ${manualDate} ${manualTime}`);
       setManualOpen(false);
       fetchData();
     } catch (err) {
@@ -321,7 +279,7 @@ export default function AttendancePage({
   const handleExportCsv = async () => {
     setExporting(true);
     try {
-      const blob = await api.exportTimesheetsCsvBlob(fromDate, toDate);
+      const blob = await api.exportTimesheetsCsvBlob(fromDate, toDate, deptFilter || undefined, searchText.trim() || undefined);
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -338,21 +296,25 @@ export default function AttendancePage({
     }
   };
 
-  const renderSpoofChip = (status: AttendanceLog["spoof_status"], score: number | null) => {
-    const scoreTxt = score != null ? ` ${score.toFixed(2)}` : "";
-    if (status === "REAL") return <StatusChip kind="success" label={`REAL${scoreTxt}`} />;
-    if (status === "NEED_REVIEW") return <StatusChip kind="warn-outline" label={`CẦN DUYỆT${scoreTxt}`} />;
-    if (status === "SPOOF_DETECTED") return <StatusChip kind="danger" label={`SPOOF${scoreTxt}`} />;
-    if (status === "SKIPPED") return <StatusChip kind="manual" label="BỎ QUA" />;
-    return <StatusChip kind="muted" label="CHỜ HẬU KIỂM" />;
+  const renderCheck = (log: AttendanceLog) => {
+    if (log.spoof_status === "SKIPPED") return <StatusChip kind="manual" label="Thủ công" />;
+    if (log.review_status === "APPROVED_VALID") return <StatusChip kind="success" label="Đã duyệt" />;
+    if (log.review_status === "CONFIRMED_VIOLATION") return <StatusChip kind="danger" label="Đã xác nhận vi phạm" />;
+    if (log.spoof_status === "REAL") return <StatusChip kind="success" label="Người thật" />;
+    if (log.spoof_status === "SPOOF_DETECTED") return <StatusChip kind="danger" label="Nghi giả mạo" />;
+    if (log.spoof_status === "NEED_REVIEW") return <StatusChip kind="warn-outline" label="Cần duyệt" />;
+    return <StatusChip kind="muted" label="Đang kiểm tra" />;
   };
 
   const renderTsStatus = (st: string) => {
-    if (st === "PRESENT") return <StatusChip kind="success" label="ĐỦ CÔNG" />;
+    if (st === "IN_PROGRESS") return <StatusChip kind="info" label="Chưa ghi nhận giờ ra" />;
+    if (st === "MISSING_CHECKIN") return <StatusChip kind="danger" label="Thiếu giờ vào" />;
+    if (st === "WEEKEND_OT") return <StatusChip kind="info" label="Tăng ca ngày nghỉ" />;
+    if (st === "PRESENT") return <StatusChip kind="success" label="Đủ lượt" />;
     if (st === "LATE") return <StatusChip kind="warn" label="ĐI TRỄ" />;
     if (st === "EARLY_LEAVE") return <StatusChip kind="warn-outline" label="VỀ SỚM" />;
     if (st === "LATE_AND_EARLY") return <StatusChip kind="danger" label="TRỄ & SỚM" />;
-    if (st === "MISSING_CHECKOUT") return <StatusChip kind="danger" label="QUÊN RA" />;
+    if (st === "MISSING_CHECKOUT") return <StatusChip kind="danger" label="Thiếu giờ ra" />;
     return <StatusChip kind="muted" label={st} />;
   };
 
@@ -377,7 +339,7 @@ export default function AttendancePage({
                 subTab === "logs" ? "bg-graphite text-paper-50" : "text-graphite-2 hover:text-graphite"
               }`}
             >
-              (a) Nhật ký chấm công
+              Nhật ký chấm công
             </button>
             <button
               type="button"
@@ -389,7 +351,7 @@ export default function AttendancePage({
                 subTab === "timesheets" ? "bg-graphite text-paper-50" : "text-graphite-2 hover:text-graphite"
               }`}
             >
-              (b) Bảng công & Vắng mặt
+              Bảng công & Vắng mặt
             </button>
           </div>
 
@@ -405,7 +367,7 @@ export default function AttendancePage({
           {subTab === "timesheets" && (
             <button
               type="button"
-              disabled={exporting}
+              disabled={exporting || loading || !fromDate || !toDate || fromDate > toDate}
               onClick={handleExportCsv}
               className="btn-secondary px-3.5 py-2 text-[13px]"
             >
@@ -490,10 +452,17 @@ export default function AttendancePage({
           />
         </div>
 
-        <button type="button" onClick={fetchData} className="btn-secondary px-2.5 py-1.5 text-[12px]">
+        <button type="button" onClick={() => fetchData()} className="btn-secondary px-2.5 py-1.5 text-[12px]">
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
         </button>
       </div>
+
+      {(!fromDate || !toDate || fromDate > toDate) && <p className="text-danger">Vui lòng chọn khoảng ngày hợp lệ.</p>}
+      {subTab === "logs" && (page > 0 || more) && <div className="flex justify-end items-center gap-3 text-sm">
+        <button className="btn-secondary" disabled={!page || loading} onClick={() => setPage(page-1)}>Trước</button>
+        Trang {page+1}
+        <button className="btn-secondary" disabled={!more || loading} onClick={() => setPage(page+1)}>Sau</button>
+      </div>}
 
       {/* Nội dung Sub-tab A: Nhật ký attendance_logs */}
       {subTab === "logs" && (
@@ -530,8 +499,8 @@ export default function AttendancePage({
                     <th className="type-caption px-3 py-2.5">Nhân viên</th>
                     <th className="type-caption px-3 py-2.5">Thời gian</th>
                     <th className="type-caption px-3 py-2.5">Nguồn / Loại</th>
-                    <th className="type-caption px-3 py-2.5">Cosine</th>
-                    <th className="type-caption px-3 py-2.5">Hậu kiểm Spoof</th>
+                    <th className="type-caption px-3 py-2.5">Tương đồng</th>
+                    <th className="type-caption px-3 py-2.5">Hậu kiểm</th>
                     <th className="type-caption px-3 py-2.5">Hiệu lực</th>
                     <th className="type-caption px-3 py-2.5 text-right">Thao tác</th>
                   </tr>
@@ -572,31 +541,14 @@ export default function AttendancePage({
                         </td>
                         <td className="px-3 py-2.5">
                           {(() => {
-                            const autoHint = autoScanHintById.get(log.id);
+                            const role = log.day_role;
                             return (
                               <>
                                 <div className="flex flex-wrap items-center gap-1.5">
-                                  <StatusChip
-                                    kind={
-                                      log.event_type === "CHECK_IN"
-                                        ? "success"
-                                        : log.event_type === "CHECK_OUT"
-                                          ? "accent"
-                                          : "info"
-                                    }
-                                    label={log.event_type}
-                                  />
-                                  {autoHint && (
-                                    <span
-                                      className={`rounded-xs px-1.5 py-0.5 text-[10px] font-semibold ${
-                                        autoHint.isCheckIn
-                                          ? "bg-success-soft text-success"
-                                          : "bg-accent-soft text-accent"
-                                      }`}
-                                    >
-                                      {autoHint.isCheckIn ? "Check-in" : "Check-out"} · Lần {autoHint.order}
-                                    </span>
-                                  )}
+                                  <StatusChip kind={role === "CHECK_IN" ? "success" : role === "CHECK_OUT" ? "accent" : "muted"}
+                                    label={role === "CHECK_IN" ? "Vào" : role === "CHECK_OUT" ? "Ra"
+                                      : role === "INTERMEDIATE" ? "Lượt giữa ngày"
+                                      : log.event_type === "CHECK_IN" ? "Vào" : log.event_type === "CHECK_OUT" ? "Ra" : "Tự động"} />
                                   {log.is_manual ? (
                                     <StatusChip kind="manual" label="THỦ CÔNG" />
                                   ) : (
@@ -618,11 +570,14 @@ export default function AttendancePage({
                           {log.match_score != null ? log.match_score.toFixed(3) : "—"}
                         </td>
                         <td className="px-3 py-2.5">
-                          {renderSpoofChip(log.spoof_status, log.spoof_score)}
+                          {renderCheck(log)}
                         </td>
                         <td className="px-3 py-2.5">
                           {log.is_valid ? (
-                            <StatusChip kind="success" label="HỢP LỆ" />
+                            !log.manual_by && (log.spoof_status === "PENDING" || (log.spoof_status === "NEED_REVIEW" &&
+                                log.review_status !== "APPROVED_VALID"))
+                              ? <StatusChip kind="warn-outline" label="Tạm tính" />
+                              : <StatusChip kind="success" label="Tính công" />
                           ) : (
                             <StatusChip kind="danger" label="ĐÃ HỦY" />
                           )}
@@ -634,8 +589,8 @@ export default function AttendancePage({
                               if (log.is_valid && hasBlockingCheckout(log)) {
                                 toast.push(
                                   "error",
-                                  "Không thể hủy Check-in trước",
-                                  "Cần hủy lượt Check-out hợp lệ trong ngày trước khi hủy Check-in."
+                                  "Không thể hủy lượt vào trước",
+                                  "Cần hủy lượt lượt ra hợp lệ trong ngày trước khi hủy lượt vào."
                                 );
                                 return;
                               }
@@ -752,7 +707,8 @@ export default function AttendancePage({
                         </td>
                         <td className="px-3 py-2.5">
                           <div className="flex items-center gap-1.5">
-                            {renderTsStatus(ts.status)}
+                            {renderTsStatus(ts.display_status || ts.status)}
+                            {ts.provisional && <StatusChip kind="warn-outline" label="Tạm tính" />}
                             {ts.has_manual_entry && <StatusChip kind="manual" label="TAY" />}
                           </div>
                         </td>
@@ -769,23 +725,23 @@ export default function AttendancePage({
             <div className="mb-3 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <UserX className="h-4 w-4 text-graphite-2" />
-                <h2 className="type-h2 text-graphite">Vắng mặt (ABSENT) ngày {toDate}</h2>
+                <h2 className="type-h2 text-graphite">Chưa chấm công ngày {toDate}</h2>
                 <span className="font-mono-num rounded-pill bg-paper-200 px-2 py-0.5 text-[11px] font-semibold text-graphite-2">
-                  {absents.length}
+                  {visibleAbsent.length}
                 </span>
               </div>
               <span className="text-[12px] text-graphite-3">
-                Truy vấn động: Nhân viên hoạt động + đã enroll + có ca làm hôm nay nhưng chưa chấm
+                Chỉ xét ngày cuối của khoảng đã chọn, với nhân viên đã đăng ký và có lịch làm.
               </span>
             </div>
 
-            {absents.length === 0 ? (
+            {visibleAbsent.length === 0 ? (
               <p className="rounded-sm border border-dashed border-paper-400 bg-paper-100 px-4 py-4 text-center text-[13px] text-graphite-2">
                 Không có nhân viên vắng mặt trong ngày {toDate}.
               </p>
             ) : (
               <div className="grid grid-cols-3 gap-3">
-                {absents.map((a) => (
+                {visibleAbsent.map((a) => (
                   <div
                     key={a.employee_id}
                     className="flex items-center justify-between rounded-sm border border-paper-400 bg-paper-50 px-3.5 py-2.5"
@@ -933,7 +889,7 @@ export default function AttendancePage({
                           : "border-paper-400 bg-paper-50 text-graphite-2 hover:bg-paper-100"
                       }`}
                     >
-                      {t === "CHECK_IN" ? "CHECK_IN (Vào)" : "CHECK_OUT (Ra)"}
+                      {t === "CHECK_IN" ? "Giờ vào" : "Giờ ra"}
                     </button>
                   ))}
                 </div>

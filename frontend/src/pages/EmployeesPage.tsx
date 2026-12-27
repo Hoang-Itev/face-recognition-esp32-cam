@@ -56,7 +56,7 @@ const POSE_SLOTS: Array<{ key: PoseType; label: string; slotIdx: number }> = [
 // ---------------------------------------------------------------------------
 // Bộ vẽ Box tương phản cao + 106 Landmark + Mũi tên 360° co giãn (đồng bộ Kiosk)
 // ---------------------------------------------------------------------------
-const PREVIEW_WARMUP_SEC = 4;
+const NO_FRAME_MS = 4000;
 const NOSE_ALPHA = 0.45;
 const MAX_YAW_DEG = 28.0;
 const MAX_PITCH_DEG = 20.0;
@@ -354,7 +354,7 @@ function drawNoseArrow(
 }
 
 // ---------------------------------------------------------------------------
-// Modal Đăng ký khuôn mặt qua Camera ESP32-CAM (Preview 4s + La Bàn 7 góc)
+// Modal Đăng ký khuôn mặt qua Camera ESP32-CAM (xem trước, thu mẫu, xác nhận)
 // ---------------------------------------------------------------------------
 type EnrollPhase = "IDLE" | "PREVIEW" | "ENROLLING";
 
@@ -375,14 +375,20 @@ function CameraEnrollModal({
   const prevCountRef = useRef(0);
   const frameSizeRef = useRef({ w: 640, h: 480 });
   const poseSmoothRef = useRef(new Map<string, PoseSmoothState>());
-  const enrollTriggeredRef = useRef(false);
-  const forceEnrollRef = useRef(false);
-
+  const token = useRef("");
+  const lastFrame = useRef(0);
+  const [samples, setSamples] = useState<string[]>([]);
+  const [previewHint, setPreviewHint] = useState("");
+  const [wasAttendance, setWasAttendance] = useState(false);
+  const [stream, setStream] = useState<"waiting" | "live" | "lost">("waiting");
+  const [attempt, setAttempt] = useState(0);
+  const [askPause, setAskPause] = useState(false);
+  const [showAngles, setShowAngles] = useState(false);
   const onlineDevices = useMemo(() => devices.filter((d) => d.is_online), [devices]);
   const [deviceId, setDeviceId] = useState<string>(onlineDevices[0]?.device_id || devices[0]?.device_id || "");
   const [freeMode, setFreeMode] = useState(false);
   const [phase, setPhase] = useState<EnrollPhase>("IDLE");
-  const [previewSec, setPreviewSec] = useState(PREVIEW_WARMUP_SEC);
+
   const [starting, setStarting] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [remainingSec, setRemainingSec] = useState(90);
@@ -400,66 +406,63 @@ function CameraEnrollModal({
     wsRef.current = null;
   }, []);
 
-  const startEnrollSession = useCallback(
-    async (force = false) => {
-      if (!deviceId) return;
-      setStarting(true);
-      setConflict(null);
-      setEnrollError(null);
-      try {
-        const res = await api.enrollStart(employee.id, {
-          device_id: deviceId,
-          free_mode: freeMode,
-          force,
-        });
-        setTotalSec(res.timeout_sec || 90);
-        setRemainingSec(res.timeout_sec || 90);
-        setGuide(null);
-        prevCountRef.current = 0;
-        poseSmoothRef.current?.clear();
-        setPhase("ENROLLING");
-        toast.push("info", "Bắt đầu thu mẫu khuôn mặt (ENROLL)", `Camera ${deviceId}`);
-      } catch (err) {
-        if (err instanceof ApiError && err.status === 409 && err.detail && typeof err.detail === "object") {
-          setConflict(err.detail as DuplicateConflictDetail);
-        } else {
-          const msg = err instanceof ApiError ? err.message : "Không mở được phiên đăng ký";
-          setEnrollError(msg);
-          toast.push("error", "Không mở được phiên đăng ký", msg);
-        }
-        setPhase("IDLE");
-        api.sendDeviceCommand(deviceId, { action: "SET_MODE", mode: "IDLE" }).catch(() => {});
-      } finally {
-        setStarting(false);
-      }
-    },
-    [deviceId, employee.id, freeMode, toast]
-  );
+  const ready = phase === "PREVIEW" && stream === "live" && !previewHint && lastOverlayMode === "LIVE_PREVIEW";
+  const startEnrollSession = async () => {
+    if (!ready || starting || Date.now() - lastFrame.current > NO_FRAME_MS) return;
+    setStarting(true);
+    setEnrollError(null);
+    try {
+      const res = await api.enrollStart(employee.id, {
+        device_id: deviceId, free_mode: freeMode, preview_token: token.current,
+      });
+      setTotalSec(res.timeout_sec);
+      setRemainingSec(res.timeout_sec);
+      setGuide(null);
+      prevCountRef.current = 0;
+      poseSmoothRef.current.clear();
+      setPhase("ENROLLING");
+    } catch (err) {
+      setEnrollError(err instanceof ApiError ? err.message : "Không mở được phiên đăng ký");
+    } finally {
+      setStarting(false);
+    }
+  };
 
-  // Đếm ngược 4 giây Preview căn chỉnh trước khi vào ENROLL
+  useEffect(() => {
+    if (!guide?.is_complete || phase !== "ENROLLING") return;
+    let disposed = false;
+    api.enrollSamples(employee.id, deviceId, token.current).then(images => {
+      if (!disposed) setSamples(images);
+    }).catch(() => {
+      if (!disposed) setEnrollError("Không tải được ảnh xem lại. Hãy chụp lại.");
+    });
+    return () => { disposed = true; };
+  }, [guide?.is_complete, phase, deviceId, employee.id]);
+
+  useEffect(() => () => {
+    const current = token.current;
+    token.current = "";
+    if (current) void api.enrollCancel(employee.id, deviceId, current).catch(() => {});
+  }, [deviceId, employee.id]);
+
   useEffect(() => {
     if (phase !== "PREVIEW") return;
-    if (previewSec <= 0) {
-      if (!enrollTriggeredRef.current) {
-        enrollTriggeredRef.current = true;
-        startEnrollSession(forceEnrollRef.current);
-      }
-      return;
-    }
-    const id = window.setTimeout(() => {
-      setPreviewSec((s) => Math.max(0, s - 1));
-    }, 1000);
-    return () => window.clearTimeout(id);
-  }, [phase, previewSec, startEnrollSession]);
+    const timer = window.setTimeout(() => {
+      setPhase("IDLE");
+      setEnrollError("Đã hết 10 phút xem trước. Hãy mở lại camera để tiếp tục.");
+    }, 600_000);
+    return () => window.clearTimeout(timer);
+  }, [phase, attempt]);
 
   // Đếm ngược TTL phiên enroll
   useEffect(() => {
     if (phase !== "ENROLLING") return;
+    const deadline = Date.now() + totalSec * 1000;
     const id = window.setInterval(() => {
-      setRemainingSec((s) => Math.max(0, s - 1));
+      setRemainingSec(Math.max(0, Math.ceil((deadline - Date.now()) / 1000)));
     }, 1000);
     return () => window.clearInterval(id);
-  }, [phase]);
+  }, [phase, totalSec]);
 
   // Kết nối WS /ws/kiosk/{device_id} trong suốt pha PREVIEW và ENROLLING
   useEffect(() => {
@@ -471,16 +474,22 @@ function CameraEnrollModal({
     ws.binaryType = "arraybuffer";
     wsRef.current = ws;
 
-    ws.onopen = () => {
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: "set_preview_submode", submode: "RECOG_TEST" }));
+    lastFrame.current = 0;
+    setStream("waiting");
+    const opened = Date.now();
+    const timer = window.setInterval(() => {
+      if (Date.now() - (lastFrame.current || opened) > (lastFrame.current ? NO_FRAME_MS : 10000)) {
+        setStream("lost");
       }
-    };
+    }, 500);
+    ws.onclose = () => { if (!disposed) setStream("lost"); };
+    let latest = 0;
 
     ws.onmessage = async (ev) => {
       if (!(ev.data instanceof ArrayBuffer)) return;
       const parsed = parseKioskBinaryPacket(ev.data);
-      if (!parsed) return;
+      if (!parsed || disposed) return;
+      const seq = ++latest;
 
       setLastOverlayMode(parsed.overlay.mode || null);
 
@@ -505,6 +514,30 @@ function CameraEnrollModal({
 
       try {
         const bmp = await createImageBitmap(parsed.jpegBlob);
+        if (disposed || seq !== latest) { bmp.close(); return; }
+        lastFrame.current = Date.now();
+        setStream("live");
+        const ov = parsed.overlay;
+        if (ov.mode === "LIVE_PREVIEW") {
+          const face = ov.boxes[0];
+          const n = ov.face_count ?? ov.boxes.length;
+          let hint = "";
+          if (ov.preparing) hint = "Đang kiểm tra khuôn mặt…";
+          else if (n > 1) hint = "Chỉ một người trong khung hình";
+          else if (n === 0) hint = "Đứng trước camera và nhìn thẳng";
+          else if (!face) hint = "Tiến lại gần camera";
+          else if (face.employee_id && face.employee_id !== employee.id)
+            hint = `Khuôn mặt đã đăng ký cho ${face.employee_name || "nhân viên khác"}`;
+          else {
+            const [x1, y1, x2, y2] = face.bbox;
+            if (Math.abs((x1+x2)/2 - bmp.width/2) > bmp.width * .25 ||
+                Math.abs((y1+y2)/2 - bmp.height/2) > bmp.height * .28)
+              hint = "Đưa mặt vào giữa khung";
+            else if (Math.abs(face.yaw ?? 0) >= 10 || Math.abs(face.pitch ?? 0) >= 10)
+              hint = "Nhìn thẳng vào camera";
+          }
+          setPreviewHint(hint);
+        }
         const canvas = canvasRef.current;
         if (!disposed && canvas) {
           const ctx = canvas.getContext("2d");
@@ -603,44 +636,57 @@ function CameraEnrollModal({
 
     return () => {
       disposed = true;
+      window.clearInterval(timer);
       ws.close();
     };
-  }, [isStreamActive, deviceId]);
+  }, [isStreamActive, deviceId, employee.id, attempt]);
 
-  const beginPreviewThenEnroll = async (force = false) => {
-    if (!deviceId) {
-      toast.push("error", "Chưa chọn camera ESP32-CAM");
-      return;
-    }
+  const openPreview = async (force = false) => {
+    if (!deviceId || starting) return;
     setStarting(true);
     setConflict(null);
     setEnrollError(null);
-    forceEnrollRef.current = force;
-    enrollTriggeredRef.current = false;
-
+    setAskPause(false);
     try {
-      await api.sendDeviceCommand(deviceId, {
-        action: "SET_MODE",
-        mode: "LIVE_PREVIEW",
-        preview_submode: "RECOG_TEST",
-      });
-      setPreviewSec(PREVIEW_WARMUP_SEC);
+      setPhase("IDLE");
+      setSamples([]);
+      setGuide(null);
+      setPreviewHint("Đang chờ hình ảnh…");
+      setStream("waiting");
+      setLastOverlayMode(null);
+      const res = await api.enrollPreview(employee.id, deviceId, force, token.current || undefined);
+      token.current = res.preview_token;
+      setWasAttendance(res.previous === "ATTENDANCE");
+      setAttempt(i => i + 1);
       setPhase("PREVIEW");
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : "Không kết nối được camera ESP32-CAM";
-      setEnrollError(msg);
-      toast.push("error", "Không mở được preview camera", msg);
+      if (err instanceof ApiError && (err.detail as {requires_confirmation?: boolean})?.requires_confirmation) {
+        setAskPause(true);
+      } else {
+        setEnrollError(err instanceof ApiError ? err.message : "Không mở được camera");
+      }
     } finally {
       setStarting(false);
     }
   };
 
+  const autoOpened = useRef(false);
+  useEffect(() => {
+    if (autoOpened.current || !deviceId || starting || phase !== "IDLE") return;
+    autoOpened.current = true;
+    if (onlineDevices.length === 1 && onlineDevices[0].device_id === deviceId) {
+      if (onlineDevices[0].mode === "ATTENDANCE") setAskPause(true);
+      else if (onlineDevices[0].mode === "IDLE" || onlineDevices[0].mode === "LIVE_PREVIEW") void openPreview();
+    }
+  }, [deviceId, onlineDevices, starting, phase]);
+
   const handleConfirm = async () => {
     setConfirming(true);
     try {
-      const res = await api.enrollConfirm(employee.id, deviceId);
+      await api.enrollConfirm(employee.id, deviceId, token.current);
+      token.current = "";
       opticalSound.ding();
-      toast.push("success", "Đăng ký khuôn mặt thành công", `Đã lưu ${res.enrolled_count} vector đặc trưng`);
+      toast.push("success", "Đã lưu khuôn mặt", employee.full_name);
       stopWs();
       onCompleted();
     } catch (err) {
@@ -657,23 +703,17 @@ function CameraEnrollModal({
   };
 
   const handleCancel = async () => {
-    stopWs();
-    if (deviceId) {
-      if (phase === "ENROLLING") {
-        try {
-          await api.enrollCancel(employee.id, deviceId);
-        } catch {
-          // bỏ qua lỗi khi đóng
-        }
-      } else if (phase === "PREVIEW") {
-        try {
-          await api.sendDeviceCommand(deviceId, { action: "SET_MODE", mode: "IDLE" });
-        } catch {
-          // bỏ qua lỗi khi đóng
-        }
-      }
+    if (starting || confirming) return;
+    setStarting(true);
+    try {
+      if (token.current) await api.enrollCancel(employee.id, deviceId, token.current);
+    } catch (err) {
+      if (!(err instanceof ApiError && err.status === 409)) toast.push("warn", "Chưa xác nhận được camera đã dừng");
+    } finally {
+      token.current = "";
+      stopWs();
+      onClose();
     }
-    onClose();
   };
 
   const capturedCount = guide?.captured_count ?? 0;
@@ -693,7 +733,7 @@ function CameraEnrollModal({
         <div className="flex shrink-0 items-center justify-between border-b border-paper-400 px-5 py-3.5">
           <div>
             <p className="type-caption text-accent">
-              CAMERA ENROLLMENT · {freeMode ? "CHẾ ĐỘ TỰ DO" : "LA BÀN 7 GÓC"}
+              {freeMode ? "CHỤP TỰ DO" : "7 ẢNH THEO HƯỚNG DẪN"}
             </p>
             <h3 className="type-h2 text-graphite">
               Đăng ký khuôn mặt: {employee.full_name} ({employee.employee_code})
@@ -717,38 +757,26 @@ function CameraEnrollModal({
                   <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#141311]/90 p-6 text-center">
                     <Compass className="h-10 w-10 text-accent" strokeWidth={1.5} />
                     <p className="mt-3 text-[14px] font-semibold text-paper-50">
-                      Chọn camera và nhấn Bắt đầu để xem trước & đăng ký
+                      {starting ? "Đang bật camera…" : askPause ? "Camera đang chấm công"
+                        : !onlineDevices.length ? "Chưa có camera trực tuyến" : "Chọn camera rồi nhấn Mở camera"}
                     </p>
                     <p className="mt-1 max-w-sm text-[12px] text-paper-400">
-                      Hệ thống sẽ mở {PREVIEW_WARMUP_SEC} giây xem trước kèm landmark & mũi tên để bạn căn mặt rồi mới tự động chụp.
+                      Bạn có thể căn mặt trước khi nhấn Bắt đầu chụp.
                     </p>
                   </div>
                 )}
 
-                {/* Banner đếm ngược chuẩn bị căn chỉnh */}
-                {phase === "PREVIEW" && (
-                  <>
-                    <div className="pointer-events-none absolute left-1/2 top-3 z-20 flex -translate-x-1/2 items-center gap-2.5 rounded-pill border border-[#00D4FF]/60 bg-graphite/90 px-4 py-1.5 text-paper-50 shadow-elev-2 backdrop-blur-sm">
-                      <span className="h-2 w-2 rounded-full bg-[#00D4FF] animate-pulse" />
-                      <span className="text-[12px] font-semibold">
-                        Chuẩn bị căn chỉnh khuôn mặt · Bắt đầu sau{" "}
-                        <span className="font-mono-num text-[14px] font-bold text-[#FFD600]">
-                          {previewSec}s
-                        </span>
-                      </span>
-                    </div>
-                    <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-                      <span className="font-mono-num text-[68px] font-extrabold text-white/85 drop-shadow-[0_4px_14px_rgba(0,0,0,0.9)]">
-                        {previewSec > 0 ? previewSec : "..."}
-                      </span>
-                    </div>
-                  </>
-                )}
-
-                {phase === "ENROLLING" && guide?.instruction && (
-                  <div className="absolute bottom-3 left-1/2 -translate-x-1/2 rounded-pill bg-graphite/92 px-4 py-1.5 text-[13px] font-semibold text-paper-50 shadow-elev-2">
-                    {guide.instruction}
+                {isStreamActive && stream !== "live" && (
+                  <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-graphite text-paper-50">
+                    {stream === "waiting" ? "Đang kết nối camera…" : "Chưa nhận được hình ảnh từ camera"}
+                    {stream === "lost" && <button className="btn-secondary" disabled={starting}
+                      onClick={() => openPreview(wasAttendance)}>Mở lại camera</button>}
                   </div>
+                )}
+                {stream === "live" && phase === "PREVIEW" && (
+                  <p className="absolute top-3 inset-x-3 text-center bg-black/70 rounded-md p-2 text-white">
+                    Xem trước · Chưa chụp ảnh
+                  </p>
                 )}
               </div>
             </div>
@@ -770,7 +798,8 @@ function CameraEnrollModal({
                     }`}
                   >
                     <span className="font-mono-num text-[11px] font-bold">
-                      {filled ? <Check className="h-3.5 w-3.5" /> : `#${i + 1}`}
+                      {samples[i] ? <img src={samples[i]} alt={`Ảnh ${i+1}`} className="aspect-square w-full object-contain" />
+                        : filled ? "Đã chụp" : `${i + 1}`}
                     </span>
                     <span className="mt-0.5 text-[10px] font-medium leading-tight">
                       {freeMode ? `Ảnh ${i + 1}` : slot.label}
@@ -789,13 +818,13 @@ function CameraEnrollModal({
                   <div>
                     <label className="type-caption mb-1.5 block text-graphite-2">Camera ESP32-CAM</label>
                     <select
-                      value={deviceId}
-                      onChange={(e) => setDeviceId(e.target.value)}
+                      value={deviceId} disabled={starting}
+                      onChange={(e) => { setDeviceId(e.target.value); setAskPause(false); }}
                       className="optical-input font-mono-num w-full py-2"
                     >
                       {devices.map((d) => (
-                        <option key={d.device_id} value={d.device_id}>
-                          {d.device_id} — {d.name} ({d.is_online ? "ONLINE" : "OFFLINE"})
+                        <option key={d.device_id} value={d.device_id} disabled={!d.is_online}>
+                          {d.device_id} — {d.name} ({d.is_online ? "Trực tuyến" : "Mất kết nối"})
                         </option>
                       ))}
                     </select>
@@ -813,7 +842,7 @@ function CameraEnrollModal({
                             : "border-paper-400 bg-paper-50 text-graphite-2"
                         }`}
                       >
-                        <p className="text-[13px] font-semibold">La Bàn 7 góc</p>
+                        <p className="text-[13px] font-semibold">Chụp theo hướng dẫn</p>
                         <p className="mt-0.5 text-[11px] text-graphite-2">
                           3 thẳng + trái + phải + ngước + cúi (khuyên dùng)
                         </p>
@@ -837,86 +866,44 @@ function CameraEnrollModal({
                 </>
               ) : (
                 <>
-                  <div className="flex items-center justify-between rounded-md border border-paper-400 bg-paper-100 p-4">
-                    <div>
-                      <span className="type-caption text-graphite-3">
-                        {phase === "PREVIEW" ? "XEM TRƯỚC CĂN CHỈNH" : "TIẾN ĐỘ THU MẪU"}
-                      </span>
-                      <p className="font-mono-num mt-1 text-[28px] font-bold text-graphite">
-                        {phase === "PREVIEW" ? `${previewSec}s` : `${capturedCount} / ${targetCount}`}
-                      </p>
-                      <p className="mt-1 text-[12px] text-graphite-2">
-                        {phase === "PREVIEW"
-                          ? "Đưa mặt vào giữa khung, chỉnh ánh sáng trước khi hệ thống tự chụp."
-                          : guide?.is_complete
-                            ? "Đã thu đủ ảnh! Nhấn Lưu để hoàn tất."
-                            : guide?.warning || "Giữ yên đầu trong khung ngắm..."}
-                      </p>
-                    </div>
-                    <ChronometerRing
-                      remainingSec={phase === "PREVIEW" ? previewSec : remainingSec}
-                      totalSec={phase === "PREVIEW" ? PREVIEW_WARMUP_SEC : totalSec}
-                      size={92}
-                    />
+                  <div className="rounded-md border border-paper-400 bg-paper-100 p-4">
+                    <p className="type-caption text-graphite-2">
+                      {phase === "PREVIEW" ? "Căn chỉnh khuôn mặt" : `Đã chụp ${capturedCount} / ${targetCount} ảnh`}
+                    </p>
+                    <p className="my-3 text-lg font-semibold text-graphite" role="status">
+                      {phase === "ENROLLING" && remainingSec === 0 ? "Phiên đã hết hạn. Vui lòng chụp lại."
+                        : stream !== "live" ? "Đang chờ hình ảnh…"
+                        : phase === "PREVIEW" ? previewHint || "Đã sẵn sàng chụp"
+                        : guide?.error ? "Phiên đã gián đoạn. Vui lòng mở lại camera."
+                        : guide?.instruction || "Nhìn thẳng vào camera"}
+                    </p>
+                    {phase === "ENROLLING" && <p>Còn {remainingSec} giây để hoàn tất</p>}
+                    {wasAttendance && <p className="mt-2 text-xs">Camera sẽ tiếp tục chấm công khi kết thúc phiên.</p>}
                   </div>
-
-                  {/* Protractor Yaw & Pitch realtime */}
-                  <div className="flex items-center justify-around rounded-md border border-paper-400 bg-paper-50 p-3">
-                    <ProtractorArc angle={liveAngles.yaw} label="YAW (TRÁI/PHẢI)" size={110} />
-                    <ProtractorArc angle={liveAngles.pitch} label="PITCH (LÊN/XUỐNG)" size={110} />
-                  </div>
-
-                  {phase === "ENROLLING" && !guide && lastOverlayMode && lastOverlayMode !== "ENROLL" && (
-                    <div className="rounded-md border border-warning/50 bg-warning-soft/60 p-3 text-[12px] text-graphite">
-                      Backend đang trả mode <strong className="font-mono-num">{lastOverlayMode}</strong> thay vì{" "}
-                      <strong className="font-mono-num">ENROLL</strong> — cần đồng bộ <code>device_modes</code> ở backend.
-                    </div>
-                  )}
+                  {phase === "PREVIEW" && <label className="flex items-center gap-2 text-sm">
+                    <input type="checkbox" checked={freeMode} disabled={starting}
+                      onChange={e => setFreeMode(e.target.checked)} />
+                    Chụp tự do 7 ảnh, bỏ qua hướng dẫn quay đầu
+                  </label>}
+                  <button type="button" className="text-xs underline" onClick={() => setShowAngles(v => !v)}>
+                    {showAngles ? "Ẩn góc quay" : "Xem góc quay"}
+                  </button>
+                  {showAngles && <div className="flex justify-around">
+                    <ProtractorArc angle={liveAngles.yaw} label="Trái / phải" size={96} />
+                    <ProtractorArc angle={liveAngles.pitch} label="Lên / xuống" size={96} />
+                  </div>}
                 </>
               )}
-
+              {askPause && <p className="text-sm font-semibold">Camera đang chấm công. Tạm dừng để đăng ký?</p>}
               {enrollError && (
                 <div className="rounded-md border border-danger/50 bg-danger-soft/60 p-3 text-[12px] text-danger">
                   <strong>Lỗi:</strong> {enrollError}
                 </div>
               )}
 
-              {/* Cảnh báo HTTP 409 trùng khuôn mặt */}
-              {conflict && (
-                <div className="rounded-md border border-danger/50 bg-danger-soft/60 p-3.5">
-                  <div className="flex items-center gap-2 text-danger">
-                    <AlertTriangle className="h-4 w-4 shrink-0" />
-                    <span className="text-[13px] font-semibold">Phát hiện khuôn mặt trùng khớp (409)</span>
-                  </div>
-                  <p className="mt-1 text-[12px] text-graphite">
-                    Trùng với{" "}
-                    <strong>
-                      {conflict.duplicate_full_name} ({conflict.duplicate_employee_code})
-                    </strong>{" "}
-                    — Cosine{" "}
-                    <span className="font-mono-num font-bold text-danger">
-                      {conflict.score.toFixed(3)}
-                    </span>{" "}
-                    (ngưỡng {conflict.threshold.toFixed(2)}).
-                  </p>
-                  <div className="mt-2.5 flex items-center gap-3">
-                    <AuthImage
-                      src={conflict.duplicate_avatar_url}
-                      alt={conflict.duplicate_full_name}
-                      fallbackText={conflict.duplicate_full_name}
-                      className="h-12 w-12 rounded-sm border border-danger/40"
-                    />
-                    <button
-                      type="button"
-                      disabled={starting}
-                      onClick={() => beginPreviewThenEnroll(true)}
-                      className="btn-primary px-3 py-1.5 text-[12px]"
-                    >
-                      Bỏ qua cảnh báo & Tiếp tục (Force)
-                    </button>
-                  </div>
-                </div>
-              )}
+              {conflict && <p className="text-danger text-sm">
+                Khuôn mặt đã được đăng ký cho {conflict.duplicate_full_name} ({conflict.duplicate_employee_code}).
+              </p>}
             </div>
 
             {/* Footer nút bấm */}
@@ -925,34 +912,22 @@ function CameraEnrollModal({
                 Hủy phiên
               </button>
               {phase === "IDLE" ? (
-                <button
-                  type="button"
-                  disabled={starting || !deviceId}
-                  onClick={() => beginPreviewThenEnroll(false)}
-                  className="btn-primary px-4 py-2 text-[13px]"
-                >
-                  {starting ? <ApertureIris size={16} spinning /> : <Camera className="h-4 w-4" />}
-                  {starting ? "Đang bật camera..." : "Bắt đầu chụp"}
+                <button type="button" disabled={starting || !onlineDevices.some(d => d.device_id === deviceId)} onClick={() => openPreview(askPause)}
+                  className="btn-primary px-4 py-2 text-[13px]">
+                  {starting ? "Đang bật camera…" : askPause ? "Tạm dừng và mở camera" : "Mở camera"}
                 </button>
               ) : phase === "PREVIEW" ? (
-                <button
-                  type="button"
-                  disabled={starting}
-                  onClick={() => setPreviewSec(0)}
-                  className="btn-primary px-4 py-2 text-[13px]"
-                >
-                  <Camera className="h-4 w-4" />
-                  Chụp ngay
-                </button>
+                <button type="button" disabled={!ready || starting} onClick={startEnrollSession}
+                  className="btn-primary px-4 py-2 text-[13px]">Bắt đầu chụp</button>
               ) : (
-                <button
-                  type="button"
-                  disabled={confirming || capturedCount === 0}
-                  onClick={handleConfirm}
-                  className="btn-primary px-4 py-2 text-[13px]"
-                >
-                  {confirming ? "Đang lưu vector..." : `Lưu ${capturedCount} mẫu khuôn mặt`}
-                </button>
+                <>
+                  <button type="button" className="btn-secondary" disabled={confirming || starting}
+                    onClick={() => openPreview(wasAttendance)}>Chụp lại</button>
+                  <button type="button" className="btn-primary px-4 py-2 text-[13px]" onClick={handleConfirm}
+                    disabled={confirming || starting || remainingSec === 0 || samples.length !== targetCount || !!conflict}>
+                    {confirming ? "Đang lưu…" : "Xác nhận lưu"}
+                  </button>
+                </>
               )}
             </div>
           </div>
@@ -1151,7 +1126,7 @@ export default function EmployeesPage({
     try {
       const res = await api.enrollUpload(uploadEmp.id, uploadFiles);
       opticalSound.ding();
-      toast.push("success", "Tải ảnh đăng ký thành công", `Đã trích xuất ${res.enrolled_count} vector khuôn mặt`);
+      toast.push("success", "Tải ảnh đăng ký thành công", `Đã trích xuất ${res.enrolled_count} ảnh mẫu`);
       setUploadEmp(null);
       setUploadFiles([]);
       await fetchAll();

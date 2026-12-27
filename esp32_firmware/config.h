@@ -46,3 +46,5 @@
 #define WS_SEND_BUF_MAX_BYTES    (200 * 1024)
 #define WIFI_RETRY_MS            5000UL
 #define MQTT_RETRY_MS            3000UL
+// IDLE keeps only the existing connection alive, never the video stream.
+#define WS_IDLE_GRACE_MS         (5UL * 60UL * 1000UL)

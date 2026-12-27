@@ -9,6 +9,7 @@ WebSocket Realtime (3 kênh) & MQTT Control Plane Handler:
 from __future__ import annotations
 
 import asyncio
+from app.telegram_delivery import caption, queued
 import inspect
 import json
 import logging
@@ -55,7 +56,7 @@ def _decode_jpeg(jpeg_bytes: bytes) -> np.ndarray | None:
     return cv2.imdecode(arr, cv2.IMREAD_COLOR)
 
 
-def _encode_jpeg(frame_bgr: np.ndarray, quality: int = 85) -> bytes:
+def _encode_jpeg(frame_bgr: np.ndarray, quality: int = 96) -> bytes:
     ok, buf = cv2.imencode(".jpg", frame_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
     if not ok:
         raise RuntimeError("Lỗi encode JPEG")
@@ -118,7 +119,14 @@ class WSManager:
         self._dashboard_clients: set[WebSocket] = set()
         self.preview_submodes: dict[str, str] = {}
         self.device_modes: dict[str, str] = {}
+        self.mode_epoch: dict[str, int] = {}
         self.kiosk_relayed_frames: int = 0
+
+    def observe_mode(self, device_id: str, mode: str) -> None:
+        # IDLE sends no frames. Remember even a short pause between identical modes.
+        if self.device_modes.get(device_id) != mode:
+            self.mode_epoch[device_id] = self.mode_epoch.get(device_id, 0) + 1
+            self.device_modes[device_id] = mode
 
     def has_kiosk_clients(self, device_id: str) -> bool:
         return bool(self._kiosk_clients.get(device_id))
@@ -303,9 +311,10 @@ class MQTTHandler:
                 settings = await get_all_settings(self.db_pool)
                 tg_cfg = settings.get("telegram_alerts") or {}
                 notified = False
-                if tg_cfg.get("enabled", True) and tg_cfg.get("offline", True):
-                    local_str = ts.astimezone(VN_TZ).strftime("%H:%M:%S %d/%m/%Y")
-                    msg = f"Camera {dev['name']} ({device_id}) mất kết nối (OFFLINE) lúc {local_str}"
+                enabled = tg_cfg.get("enabled", True) and tg_cfg.get("offline", True)
+                job = queued(self.notify_client, enabled)
+                if enabled and not job:
+                    msg = caption("CAMERA_OFFLINE", device_id, ts)
                     notified = await _send_telegram_compat(self.notify_client, "CAMERA_OFFLINE", msg)
 
                 vio = await create_violation(
@@ -317,6 +326,7 @@ class MQTTHandler:
                     details={
                         "device_code": device_id,
                         "device_name": dev["name"],
+                        **job,
                         "offline_at": ts.astimezone(VN_TZ).isoformat(),
                     },
                     notified_telegram=notified,
@@ -377,7 +387,7 @@ class MQTTHandler:
             if mode not in VALID_MODES:
                 mode = None
         if mode is not None:
-            self.ws_manager.device_modes[device_id] = mode
+            self.ws_manager.observe_mode(device_id, mode)
 
         wifi_rssi = payload.get("wifi_rssi")
         free_heap_kb = payload.get("free_heap_kb")
@@ -424,7 +434,7 @@ class MQTTHandler:
             mode = payload.get("mode")
             if mode is not None and str(mode).upper() in VALID_MODES:
                 m_up = str(mode).upper()
-                self.ws_manager.device_modes[device_id] = m_up
+                self.ws_manager.observe_mode(device_id, m_up)
                 async with self.db_pool.acquire() as conn:
                     await conn.execute("UPDATE devices SET mode = $2 WHERE device_id = $1;", device_id, m_up)
             if payload.get("flash_level") is not None:
@@ -461,7 +471,7 @@ async def ws_camera(ws: WebSocket, device_id: str) -> None:
         return
 
     await ws.accept()
-    ws_manager.device_modes[device_id] = str(dev.get("mode") or "IDLE")
+    ws_manager.device_modes.setdefault(device_id, str(dev.get("mode") or "IDLE"))
     async with pool.acquire() as conn:
         await conn.execute(
             "UPDATE devices SET is_online = TRUE, last_seen_at = NOW() WHERE id = $1;",
@@ -473,6 +483,8 @@ async def ws_camera(ws: WebSocket, device_id: str) -> None:
     done_info_by_tid: dict[Any, dict[str, Any]] = {}
 
     async def _processor() -> None:
+        previous_mode = None
+        last_frame_time = 0.0
         while True:
             item = await slot.get()
             if item is None:
@@ -482,7 +494,10 @@ async def ws_camera(ws: WebSocket, device_id: str) -> None:
             status_str = "OK"
 
             try:
+                epoch = ws_manager.mode_epoch.get(device_id, 0)
                 frame_bgr = await asyncio.to_thread(_decode_jpeg, jpeg_bytes)
+                if epoch != ws_manager.mode_epoch.get(device_id, 0):
+                    continue
                 if frame_bgr is None:
                     await ws.send_json(
                         {"frame_seq": frame_seq, "t_server_ms": 0.0, "status": "BAD_JPEG"}
@@ -498,6 +513,18 @@ async def ws_camera(ws: WebSocket, device_id: str) -> None:
                     "boxes": [],
                 }
 
+                if mode == "IDLE":
+                    continue  # ignore any in-flight image after stop
+                changed = previous_mode != (mode, epoch) or t_recv - last_frame_time > 4
+                previous_mode, last_frame_time = (mode, epoch), t_recv
+                if changed:
+                    done_info_by_tid.clear()
+                    pipeline = app.state.pipelines.get(device_id)
+                    if pipeline is not None and hasattr(pipeline, "reset_device"):
+                        pipeline.reset_device(device_id)
+                    if mode == "LIVE_PREVIEW" and ws_manager.has_kiosk_clients(device_id):
+                        # Paint the first JPEG without waiting for the database match.
+                        await ws_manager.broadcast_kiosk_frame(device_id, {**overlay, "preparing": True}, jpeg_bytes)
                 if mode == "ENROLL":
                     enroll_res = await asyncio.to_thread(
                         enroll_mgr.process_enroll_frame, device_id, frame_bgr
@@ -531,7 +558,10 @@ async def ws_camera(ws: WebSocket, device_id: str) -> None:
                             frame_bgr,
                             **pipe_kwargs,
                         )
+                        if mode != ws_manager.device_modes.get(device_id) or epoch != ws_manager.mode_epoch.get(device_id, 0):
+                            continue
                         boxes = result.get("boxes", [])
+                        overlay["face_count"] = result.get("face_count", len(boxes))
 
                         if mode == "ATTENDANCE":
                             for rec in result.get("recognitions", []):
@@ -565,6 +595,7 @@ async def ws_camera(ws: WebSocket, device_id: str) -> None:
                                     await asyncio.to_thread(storage.put_bytes, s3_key, raw_crop_bytes, "image/jpeg")
 
                                 now_vn = datetime.now(VN_TZ)
+                                job = queued(notify, vio.get("should_notify_telegram"))
                                 vio_row = await create_violation(
                                     pool,
                                     violation_type=vio["type"],
@@ -572,14 +603,14 @@ async def ws_camera(ws: WebSocket, device_id: str) -> None:
                                     device_uuid=dev["id"],
                                     work_date=now_vn.date(),
                                     s3_key=s3_key,
-                                    details=vio.get("details") or {},
+                                    details={**(vio.get("details") or {}), "device_code": device_id, **job},
                                     notified_telegram=False,
                                 )
-                                if vio.get("should_notify_telegram"):
+                                if vio.get("should_notify_telegram") and not job:
                                     sent = await _send_telegram_compat(
                                         notify,
                                         vio["type"],
-                                        f"Cảnh báo {vio['type']} tại camera {device_id} lúc {now_vn.strftime('%H:%M:%S')}",
+                                        caption(vio["type"], device_id, now_vn),
                                         image_bytes=raw_crop_bytes,
                                     )
                                     if sent:
@@ -695,7 +726,8 @@ async def ws_kiosk(ws: WebSocket, device_id: str) -> None:
                 await ws.send_json({"type": "pong", "client_ts": msg.get("client_ts")})
             elif msg_type == "set_preview_submode":
                 submode = str(msg.get("submode", "")).upper()
-                if submode in VALID_SUBMODES:
+                if (submode in VALID_SUBMODES and ws_manager.device_modes.get(device_id) == "LIVE_PREVIEW"
+                        and device_id not in ws.app.state.enroll_manager.previews):
                     ws_manager.preview_submodes[device_id] = submode
                     pipeline = ws.app.state.pipelines.get(device_id)
                     if pipeline is not None and hasattr(pipeline, "reset_device"):

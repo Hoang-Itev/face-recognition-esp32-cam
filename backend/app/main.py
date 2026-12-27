@@ -17,6 +17,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.ai_pipeline import AttendancePipeline
+from app.telegram_delivery import run_delivery
 from app.cloud import get_mqtt, get_notifier, get_queue, get_storage
 from app.config import get_config, get_default_settings
 from app.db import close_db_pool, create_db_pool, get_all_settings, search_best_embedding
@@ -167,10 +168,16 @@ def create_app(
                     logger.warning("Lỗi dọn phiên ENROLL: %s", exc)
 
         cleanup_task = asyncio.create_task(_enroll_cleanup_loop())
+        delivery = None
+        if getattr(notify, "defer_telegram", False) is True:
+            delivery = asyncio.create_task(run_delivery(app.state.db_pool, app.state.storage, notify))
 
         try:
             yield
         finally:
+            if delivery:
+                delivery.cancel()
+                await asyncio.gather(delivery, return_exceptions=True)
             if cleanup_task is not None:
                 cleanup_task.cancel()
                 try:

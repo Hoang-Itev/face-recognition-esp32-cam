@@ -684,7 +684,8 @@ class ConsoleNotifier(NotifierAdapter):
 
 
 class TelegramSESNotifier(NotifierAdapter):
-    """Gửi cảnh báo tức thời qua Telegram Bot API và báo cáo cuối ngày qua Amazon SES."""
+    """Telegram delivery is handled outside the camera and spoof processing loops."""
+    defer_telegram = True
 
     def __init__(
         self,
@@ -724,16 +725,16 @@ class TelegramSESNotifier(NotifierAdapter):
 
         clean_title = (title or "").strip()
         clean_msg = (message or "").strip()
-        full_text = f"[{clean_title}]\n{clean_msg}" if clean_title and clean_title not in clean_msg else (clean_msg or clean_title)
+        full_text = clean_msg or clean_title
         base_url = f"https://api.telegram.org/bot{self.bot_token}"
 
         try:
             async with httpx.AsyncClient(timeout=15.0) as client:
                 if image_bytes:
                     resp = await client.post(
-                        f"{base_url}/sendPhoto",
+                        f"{base_url}/sendDocument",
                         data={"chat_id": self.chat_id, "caption": full_text[:1024]},
-                        files={"photo": ("evidence.jpg", image_bytes, "image/jpeg")},
+                        files={"document": ("camera.jpg", image_bytes, "image/jpeg")},
                     )
                 else:
                     resp = await client.post(
@@ -749,7 +750,7 @@ class TelegramSESNotifier(NotifierAdapter):
                 return False
             return True
         except Exception as exc:
-            logger.warning("Không gửi được cảnh báo Telegram (%s): %s", title, exc)
+            logger.warning("Không gửi được cảnh báo Telegram (%s): %s", title, type(exc).__name__)
             return False
 
     async def send_email(

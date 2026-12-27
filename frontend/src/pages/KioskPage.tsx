@@ -496,126 +496,67 @@ function drawNoseArrow(
   ctx.restore();
 }
 
-/** Mũi tên thử thách + đồng hồ đếm ngược cỡ lớn đặt trên box (chế độ ATTENDANCE) */
-function LivenessArrowWidget({
-  dir,
-  instruction,
-  remainingSec,
-  timeoutSec,
-  compact = false,
-}: {
-  dir?: string;
-  instruction?: string;
-  remainingSec?: number | null;
-  timeoutSec?: number | null;
-  compact?: boolean;
-}) {
-  const d = (dir || "STRAIGHT").toUpperCase();
-  const isPitch = d === "UP" || d === "DOWN" || d === "LOOK_UP" || d === "LOOK_DOWN";
-  const isStraight = d === "STRAIGHT";
+const MODE_LABEL: Record<DeviceMode, string> = {
+  IDLE: "Tạm dừng", LIVE_PREVIEW: "Xem thử", ATTENDANCE: "Chấm công", ENROLL: "Đăng ký",
+};
 
-  const rotationDeg: Record<string, number> = {
-    RIGHT: 0,
-    TURN_RIGHT: 0,
-    DOWN: 90,
-    LOOK_DOWN: 90,
-    LEFT: 180,
-    TURN_LEFT: 180,
-    UP: -90,
-    LOOK_UP: -90,
-  };
-  const deg = rotationDeg[d] ?? 0;
+function resultText(ov: KioskOverlay, b: KioskBoxEx) {
+  if (ov.mode === "LIVE_PREVIEW") {
+    if (ov.preview_submode === "SPOOF_TEST") {
+      const kind = normalizeSpoofLabel(b.spoof_label);
+      return kind === "REAL" ? "Người thật" : kind === "SPOOF" ? "Giả mạo" : "Chưa xác định";
+    }
+    return b.employee_name || "Chưa nhận ra khuôn mặt";
+  }
+  if (b.outcome === "ACTIVE_LIVENESS_FAILED") return "Hết thời gian. Thử lại sau 3 giây";
+  if (b.outcome === "UNKNOWN_FACE") return "Chưa nhận ra. Vui lòng thử lại";
+  return b.message || b.instruction || b.employee_name || "";
+}
 
-  // Tách số giây dự phòng nếu backend đã ghép "(8s)" vào instruction
-  const parsedFromText = instruction?.match(/\((\d+)s\)\s*$/);
-  const secsLeft =
-    typeof remainingSec === "number" && Number.isFinite(remainingSec)
-      ? Math.max(1, Math.ceil(remainingSec))
-      : parsedFromText
-        ? Number(parsedFromText[1])
-        : null;
-  const cleanInstruction = instruction ? instruction.replace(/\s*\(\d+s\)\s*$/, "") : "";
-  const progressPct =
-    typeof remainingSec === "number" && typeof timeoutSec === "number" && timeoutSec > 0
-      ? Math.max(0, Math.min(100, (remainingSec / timeoutSec) * 100))
-      : null;
-  const urgent = secsLeft != null && secsLeft <= 3;
+// Keep labels on the image coordinates in both layouts, including letterboxed video.
+function drawLabels(ctx: CanvasRenderingContext2D, ov: KioskOverlay, w: number, h: number) {
+  const used: number[][] = [];
+  ctx.font = '700 16px "Plus Jakarta Sans", sans-serif';
+  for (const box of ov.boxes) {
+    const b = asBoxEx(box);
+    const text = resultText(ov, b);
+    if (!text) continue;
+    const [left, top, right, bottom] = b.bbox;
+    const width = Math.min(w - 8, ctx.measureText(text).width + 22);
+    const x = Math.max(4, Math.min(w - width - 4, (left + right - width)/2));
+    const y = [bottom + 5, top - 35, h - 38, h - 72, h - 106, 48].find(y =>
+      y >= 4 && y + 30 < h && !used.some(([x0, y0, x1]) => x < x1 && x + width > x0 && Math.abs(y0-y) < 32)
+    ) ?? Math.max(4, Math.min(bottom, h - 34));
+    used.push([x,y,x+width]);
+    ctx.fillStyle = "rgba(13,12,10,.92)";
+    ctx.fillRect(x, y, width, 30);
+    ctx.fillStyle = getBoxTheme(b, ov.mode === "LIVE_PREVIEW" ? ov.preview_submode : undefined).box;
+    ctx.fillRect(x, y, 4, 30);
+    ctx.fillStyle = "white";
+    ctx.fillText(text, x + 11, y + 21, width - 18);
+  }
+}
 
-  return (
-    <div className="pointer-events-none flex flex-col items-center">
-      {isStraight ? (
-        <div className="flex items-center gap-1.5 rounded-pill border border-paper-50/20 bg-graphite/90 px-3 py-1 text-[12px] font-semibold text-paper-50 shadow-elev-1 backdrop-blur-sm">
-          <span className="h-2 w-2 rounded-full bg-accent" />
-          <span>{cleanInstruction || "Nhìn thẳng"}</span>
-        </div>
-      ) : (
-        <div className="flex flex-col items-center gap-1">
-          <div className="flex items-center gap-2">
-            <div
-              className={`flex items-center justify-center rounded-full border-2 bg-graphite/95 shadow-elev-2 backdrop-blur-sm ${
-                compact ? "h-10 w-10" : "h-14 w-14"
-              } ${urgent ? "border-[#FF3B30] text-[#FF3B30]" : "border-[#FFD600] text-[#FFD600]"}`}
-              style={{
-                transform: `rotate(${deg}deg)`,
-                transition: "transform 400ms cubic-bezier(0.34, 1.56, 0.64, 1)",
-              }}
-            >
-              {isPitch ? (
-                <svg width={compact ? 22 : 30} height={compact ? 22 : 30} viewBox="0 0 28 28" fill="none">
-                  <path d="M6 7L13 14L6 21" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
-                  <path d="M14 7L21 14L14 21" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
-                </svg>
-              ) : (
-                <svg width={compact ? 22 : 30} height={compact ? 22 : 30} viewBox="0 0 28 28" fill="none">
-                  <path d="M6 14H22M22 14L15 7M22 14L15 21" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
-                </svg>
-              )}
-            </div>
-
-            {secsLeft != null && (
-              <div
-                className={`flex flex-col items-center justify-center rounded-md border-2 bg-[#0D0C0A]/95 shadow-elev-2 backdrop-blur-sm ${
-                  compact ? "min-w-[54px] px-2 py-1" : "min-w-[74px] px-3 py-1.5"
-                } ${
-                  urgent
-                    ? "border-[#FF3B30] text-[#FF5252] animate-pulse"
-                    : "border-[#FFD600] text-[#FFD600]"
-                }`}
-              >
-                <span
-                  className={`font-mono-num font-black leading-none tracking-tight ${
-                    compact ? "text-[22px]" : "text-[32px]"
-                  }`}
-                >
-                  {secsLeft}s
-                </span>
-                {progressPct != null && (
-                  <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-white/15">
-                    <div
-                      className={`h-full transition-all duration-150 ${
-                        urgent ? "bg-[#FF3B30]" : "bg-[#FFD600]"
-                      }`}
-                      style={{ width: `${progressPct}%` }}
-                    />
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-
-          {cleanInstruction && (
-            <span
-              className={`rounded-xs bg-[#0D0C0A]/92 font-bold text-paper-50 shadow-elev-1 ${
-                compact ? "px-2 py-0.5 text-[11px]" : "px-3 py-1 text-[14px]"
-              }`}
-            >
-              {cleanInstruction}
-            </span>
-          )}
-        </div>
-      )}
-    </div>
-  );
+function useFreshStream(id: string, active: boolean, clear: () => void) {
+  const last = useRef(0);
+  const [lost, setLost] = useState(false);
+  const clearRef = useRef(clear);
+  clearRef.current = clear;
+  const markFrame = useCallback(() => { last.current = Date.now(); setLost(false); }, []);
+  useEffect(() => {
+    const since = Date.now();
+    last.current = 0;
+    setLost(false);
+    if (!active) return;
+    const timer = window.setInterval(() => {
+      if (Date.now() - (last.current || since) > (last.current ? 4000 : 10000)) {
+        clearRef.current();
+        setLost(true);
+      }
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [id, active]);
+  return {lost, markFrame};
 }
 
 /** Ô camera độc lập dùng trong chế độ xem lưới nhiều camera cùng lúc */
@@ -635,6 +576,8 @@ function KioskGridTile({
   const [overlay, setOverlay] = useState<KioskOverlay | null>(null);
   const [wsStatus, setWsStatus] = useState<"connecting" | "open" | "closed">("closed");
   const [sending, setSending] = useState(false);
+  const {lost, markFrame} = useFreshStream(device.device_id, device.mode !== "IDLE" || !!overlay, () => setOverlay(null));
+
 
   const drawFrame = useCallback((bitmap: ImageBitmap, ov: KioskOverlay) => {
     const canvas = canvasRef.current;
@@ -670,7 +613,7 @@ function KioskGridTile({
       const bw = Math.max(1, x2 - x1);
       const bh = Math.max(1, y2 - y1);
       const stUpper = (b.state || "").toUpperCase();
-      const theme = getBoxTheme(b, ov.preview_submode);
+      const theme = getBoxTheme(b, ov.mode === "LIVE_PREVIEW" ? ov.preview_submode : undefined);
 
       if (stUpper !== "DONE") {
         drawLandmarks(ctx, b.landmarks, b.kps5, theme.lmk);
@@ -686,28 +629,8 @@ function KioskGridTile({
         drawNoseArrow(ctx, smoothed.noseX, smoothed.noseY, smoothed.yaw, smoothed.pitch, bw, w, h);
       }
 
-      let bottomText = b.message || "";
-      if (!bottomText) {
-        if (b.employee_name) {
-          bottomText = `${b.employee_name}${b.match_score != null ? ` (${b.match_score.toFixed(2)})` : ""}`;
-        } else if (stUpper === "DONE" || stUpper === "RECOG_TEST") {
-          bottomText = "Người lạ (UNKNOWN)";
-        }
-      }
-      if (bottomText) {
-        ctx.font = '700 15px "Plus Jakarta Sans", sans-serif';
-        const botH = 28;
-        const botW = ctx.measureText(bottomText).width + 20;
-        const bx = Math.max(4, Math.min(w - botW - 4, x1));
-        const by = Math.min(h - botH - 4, y2 + 6);
-        ctx.fillStyle = "rgba(13, 12, 10, 0.92)";
-        ctx.fillRect(bx, by, botW, botH);
-        ctx.fillStyle = theme.box;
-        ctx.fillRect(bx, by, 5, botH);
-        ctx.fillStyle = "#FFFFFF";
-        ctx.fillText(bottomText, bx + 12, by + 19.5);
-      }
     }
+    drawLabels(ctx, ov, w, h);
   }, []);
 
   useEffect(() => {
@@ -727,10 +650,10 @@ function KioskGridTile({
         if (!(ev.data instanceof ArrayBuffer)) return;
         const parsed = parseKioskBinaryPacket(ev.data);
         if (!parsed) return;
-        setOverlay(parsed.overlay);
+
         try {
           const bmp = await createImageBitmap(parsed.jpegBlob);
-          if (!disposed) drawFrame(bmp, parsed.overlay);
+          if (!disposed) { markFrame(); setOverlay(parsed.overlay); drawFrame(bmp, parsed.overlay); }
           else bmp.close();
         } catch {
           // bỏ qua frame lỗi
@@ -738,6 +661,7 @@ function KioskGridTile({
       };
       ws.onclose = () => {
         if (disposed) return;
+        setOverlay(null);
         setWsStatus("closed");
         retryTimer = window.setTimeout(connect, 2500);
       };
@@ -759,7 +683,7 @@ function KioskGridTile({
     setSending(true);
     try {
       await api.sendDeviceCommand(device.device_id, { action: "SET_MODE", mode });
-      if (mode === "IDLE") setOverlay(null);
+      setOverlay(null);
       await onRefreshShell();
     } catch (err) {
       toast.push("error", "Đổi chế độ thất bại", err instanceof ApiError ? err.message : undefined);
@@ -784,15 +708,15 @@ function KioskGridTile({
         <div className="flex items-center gap-1">
           {(
             [
-              { mode: "IDLE", label: "IDLE" },
-              { mode: "LIVE_PREVIEW", label: "LIVE" },
-              { mode: "ATTENDANCE", label: "ATT" },
+              { mode: "IDLE", label: "Tạm dừng" },
+              { mode: "LIVE_PREVIEW", label: "Xem thử" },
+              { mode: "ATTENDANCE", label: "Chấm công" },
             ] as Array<{ mode: DeviceMode; label: string }>
           ).map((item) => (
             <button
               key={item.mode}
               type="button"
-              disabled={sending}
+              disabled={sending || !device.is_online}
               onClick={() => quickMode(item.mode)}
               className={`rounded-xs px-2 py-0.5 font-mono-num text-[10px] font-bold transition-colors ${
                 currentMode === item.mode
@@ -822,50 +746,18 @@ function KioskGridTile({
         <canvas ref={canvasRef} width={640} height={480} className="h-full w-full object-contain" />
 
         {(!isStreaming || !overlay) && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#141311]/90 p-4 text-center">
+          <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#141311] p-4 text-center">
             <ApertureIris size={30} spinning={isStreaming && wsStatus === "open"} className="text-paper-300" />
             <p className="mt-2 font-mono-num text-[11px] font-semibold text-paper-100">
-              {currentMode === "IDLE"
-                ? "CHẾ ĐỘ CHỜ (IDLE)"
-                : device.is_online
-                  ? "ĐANG KẾT NỐI LUỒNG..."
-                  : "NGOẠI TUYẾN (OFFLINE)"}
+              {!device.is_online ? "Camera ngoại tuyến" : currentMode === "IDLE" ? "Đã tạm dừng"
+                : lost ? "Mất hình ảnh. Chọn lại chế độ để thử lại." : "Đang kết nối camera…"}
             </p>
           </div>
         )}
 
-        {(overlay?.boxes || []).map((box, idx) => {
-          const b = asBoxEx(box);
-          if (currentMode !== "ATTENDANCE") return null;
-          if (b.state !== "LIVENESS_CHALLENGE" && b.state !== "WAIT_FRONTAL") return null;
-          const [x1, y1, x2] = b.bbox;
-          const { w, h } = frameSizeRef.current;
-          const cxPct = (((x1 + x2) / 2) / w) * 100;
-          const topPct = (Math.max(6, y1 - 76) / h) * 100;
-          return (
-            <div
-              key={`${b.track_id ?? idx}`}
-              className="pointer-events-none absolute z-10 -translate-x-1/2"
-              style={{ left: `${cxPct}%`, top: `${topPct}%` }}
-            >
-              <LivenessArrowWidget
-                compact
-                dir={b.arrow_dir || b.target_action || "STRAIGHT"}
-                instruction={b.instruction}
-                remainingSec={b.remaining_sec}
-                timeoutSec={b.timeout_sec}
-              />
-            </div>
-          );
-        })}
-
-        <div className="pointer-events-none absolute bottom-2 left-2 rounded-xs bg-graphite/80 px-2 py-0.5 font-mono-num text-[10px] text-paper-50">
-          FPS {overlay?.fps != null ? overlay.fps.toFixed(1) : "—"} ·{" "}
-          {overlay?.latency_ms != null ? `${Math.round(overlay.latency_ms)}ms` : "—"}
-        </div>
-        <div className="pointer-events-none absolute bottom-2 right-2 rounded-xs bg-graphite/80 px-2 py-0.5 font-mono-num text-[10px] text-paper-50">
-          {overlay?.boxes?.length ?? 0}/3 mặt
-        </div>
+        {overlay && currentMode === "LIVE_PREVIEW" && (
+          <p className="absolute top-1 left-2 rounded bg-black/75 px-2 text-xs text-white">Xem thử · Không ghi công</p>
+        )}
       </div>
     </div>
   );
@@ -904,6 +796,12 @@ export default function KioskPage({
   const [flashSlider, setFlashSlider] = useState<number>(0);
   const [flashPopoverOpen, setFlashPopoverOpen] = useState(false);
   const [sendingCmd, setSendingCmd] = useState(false);
+  const [diagnostics, setDiagnostics] = useState(false);
+  const {lost, markFrame} = useFreshStream(activeDeviceId, viewMode === "single" &&
+    (selectedDevice?.mode !== "IDLE" || !!overlay), () => {
+    setOverlay(null);
+    hasFrameRef.current = false;
+  });
   const [shutterFlash, setShutterFlash] = useState(false);
   const [snapshotUrl, setSnapshotUrl] = useState<string | null>(null);
   const [snapshotLoading, setSnapshotLoading] = useState(false);
@@ -1030,7 +928,7 @@ export default function KioskPage({
       const bw = Math.max(1, x2 - x1);
       const bh = Math.max(1, y2 - y1);
       const stUpper = (b.state || "").toUpperCase();
-      const theme = getBoxTheme(b, ov.preview_submode);
+      const theme = getBoxTheme(b, ov.mode === "LIVE_PREVIEW" ? ov.preview_submode : undefined);
 
       // 1. Landmark 106
       if (stUpper !== "DONE") {
@@ -1053,77 +951,8 @@ export default function KioskPage({
         drawNoseArrow(ctx, smoothed.noseX, smoothed.noseY, smoothed.yaw, smoothed.pitch, bw, w, h);
       }
 
-      // 4. Nhãn trên box
-      const spoofScore = getSpoofScore(b);
-      const spoofKind = normalizeSpoofLabel(b.spoof_label);
-      const realTh = b.spoof_real_threshold ?? 0.75;
-      const fakeTh = b.spoof_fake_threshold ?? 0.45;
-
-      let topLabel = `#${b.track_id ?? idx + 1}`;
-      if (ov.preview_submode === "SPOOF_TEST" || spoofKind) {
-        const tag = spoofKind || "CHECK";
-        topLabel = spoofScore != null ? `${tag} · ${spoofScore.toFixed(2)}` : tag;
-      } else if (ov.mode === "LIVE_PREVIEW" && ov.preview_submode === "RECOG_TEST") {
-        topLabel = `#${b.track_id ?? idx + 1} · ${Math.round(bw)}×${Math.round(bh)}px`;
-        if (dirForTag) topLabel += ` · ${DIR_LABEL_VI[dirForTag]}`;
-      } else if (dirForTag) {
-        topLabel = `ID #${b.track_id ?? idx + 1} · ${DIR_LABEL_VI[dirForTag]}`;
-      }
-
-      ctx.font = '700 13px "JetBrains Mono", monospace';
-      const topH = 22;
-      const topW = ctx.measureText(topLabel).width + 18;
-      const tx = Math.max(4, Math.min(w - topW - 4, x1));
-      const ty = Math.max(4, y1 - topH - 4);
-      ctx.fillStyle = "rgba(13, 12, 10, 0.90)";
-      ctx.fillRect(tx, ty, topW, topH);
-      ctx.fillStyle = theme.box;
-      ctx.fillRect(tx, ty, 4, topH);
-      ctx.fillStyle = "#FFFFFF";
-      ctx.fillText(topLabel, tx + 10, ty + 15.5);
-
-      // 5. Nhãn dưới box
-      let bottomText = b.message || "";
-      if (!bottomText) {
-        if (ov.preview_submode === "SPOOF_TEST" || spoofKind) {
-          if (spoofScore != null) {
-            if (spoofKind === "REAL") {
-              bottomText = `NGƯỜI THẬT · ${spoofScore.toFixed(2)} (≥ ${realTh.toFixed(2)})`;
-            } else if (spoofKind === "SPOOF") {
-              bottomText = `GIẢ MẠO (SPOOF) · ${spoofScore.toFixed(2)} (< ${fakeTh.toFixed(2)})`;
-            } else {
-              bottomText = `CẦN XEM XÉT · ${spoofScore.toFixed(2)} (${fakeTh.toFixed(2)}–${realTh.toFixed(2)})`;
-            }
-          } else {
-            bottomText = "Chưa có điểm Anti-Spoof";
-          }
-        } else if (b.employee_name) {
-          bottomText = `${b.employee_name}${b.match_score != null ? ` (${b.match_score.toFixed(2)})` : ""}`;
-        } else if (stUpper === "RECOG_TEST") {
-          bottomText =
-            b.match_score != null
-              ? `Người lạ (${b.match_score.toFixed(2)})`
-              : "Người lạ (UNKNOWN)";
-        } else if (stUpper === "DONE") {
-          bottomText = "Người lạ (UNKNOWN)";
-        }
-      }
-
-      if (bottomText) {
-        ctx.font = '700 15px "Plus Jakarta Sans", sans-serif';
-        const botH = 28;
-        const botW = ctx.measureText(bottomText).width + 20;
-        const bx = Math.max(4, Math.min(w - botW - 4, x1));
-        const by = Math.min(h - botH - 4, y2 + 6);
-        ctx.fillStyle = "rgba(13, 12, 10, 0.92)";
-        ctx.fillRect(bx, by, botW, botH);
-        ctx.fillStyle = theme.box;
-        ctx.fillRect(bx, by, 5, botH);
-        ctx.fillStyle = "#FFFFFF";
-        ctx.fillText(bottomText, bx + 12, by + 19.5);
-      }
     }
-
+    drawLabels(ctx, ov, w, h);
     if (firstDir !== null) {
       setPrimaryArrowDir((prev) => (prev === firstDir ? prev : firstDir));
     }
@@ -1172,13 +1001,15 @@ export default function KioskPage({
         if (ev.data instanceof ArrayBuffer) {
           const parsed = parseKioskBinaryPacket(ev.data);
           if (!parsed) return;
-          setOverlay(parsed.overlay);
-          if (parsed.overlay.preview_submode) {
+
+          if (parsed.overlay.mode === "LIVE_PREVIEW" && parsed.overlay.preview_submode) {
             setSubmode(parsed.overlay.preview_submode);
           }
           try {
             const bmp = await createImageBitmap(parsed.jpegBlob);
             if (!disposed) {
+              markFrame();
+              setOverlay(parsed.overlay);
               drawFrame(bmp, parsed.overlay);
             } else {
               bmp.close();
@@ -1192,6 +1023,8 @@ export default function KioskPage({
       ws.onclose = () => {
         window.clearInterval(pingTimer);
         if (disposed) return;
+        hasFrameRef.current = false;
+        setOverlay(null);
         setWsStatus("closed");
         retryTimer = window.setTimeout(connect, 2500);
       };
@@ -1217,12 +1050,9 @@ export default function KioskPage({
         mode,
         preview_submode: mode === "LIVE_PREVIEW" ? submode : undefined,
       });
-      toast.push("info", `Đã gửi lệnh chuyển sang ${mode}`, `Camera ${activeDeviceId}`);
-      poseSmoothRef.current?.clear();
-      if (mode === "IDLE") {
-        hasFrameRef.current = false;
-        setOverlay(null);
-      }
+      poseSmoothRef.current.clear();
+      hasFrameRef.current = false;
+      setOverlay(null);
       await onRefreshShell();
     } catch (err) {
       toast.push("error", "Đổi chế độ thất bại", err instanceof ApiError ? err.message : undefined);
@@ -1232,21 +1062,17 @@ export default function KioskPage({
   };
 
   const changeSubmode = async (next: PreviewSubMode) => {
-    setSubmode(next);
-    poseSmoothRef.current?.clear();
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: "set_preview_submode", submode: next }));
-    }
-    if (activeDeviceId && currentMode === "LIVE_PREVIEW") {
-      try {
-        await api.sendDeviceCommand(activeDeviceId, {
-          action: "SET_MODE",
-          mode: "LIVE_PREVIEW",
-          preview_submode: next,
-        });
-      } catch {
-        // WS đã đổi ngay lập tức
-      }
+    if (!activeDeviceId || sendingCmd || currentMode !== "LIVE_PREVIEW") return;
+    setSendingCmd(true);
+    try {
+      await api.sendDeviceCommand(activeDeviceId, {action: "SET_MODE", mode: "LIVE_PREVIEW", preview_submode: next});
+      setSubmode(next);
+      setOverlay(null);
+      poseSmoothRef.current.clear();
+    } catch (err) {
+      toast.push("error", err instanceof ApiError ? err.message : "Không chuyển được chế độ");
+    } finally {
+      setSendingCmd(false);
     }
   };
 
@@ -1444,12 +1270,13 @@ export default function KioskPage({
             <button
               key={m}
               type="button"
+              disabled={sendingCmd || !selectedDevice?.is_online}
               onClick={() => sendMode(m)}
               className={`rounded-pill px-2.5 py-1 text-[11px] font-semibold ${
                 currentMode === m ? "bg-accent text-paper-50" : "text-paper-300 hover:bg-paper-50/10"
               }`}
             >
-              {m}
+              {MODE_LABEL[m]}
             </button>
           ))}
           <button
@@ -1483,20 +1310,21 @@ export default function KioskPage({
 
           {/* Màn chờ khi IDLE hoặc chưa có frame */}
           {(!isStreaming || !overlay) && (
-            <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#141311]/90 text-center">
+            <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#141311] text-center">
               <ApertureIris size={42} spinning={isStreaming && wsStatus === "open"} className="text-paper-300" />
               <p className="mt-3 font-mono-num text-[13px] font-semibold tracking-wider text-paper-50">
-                {currentMode === "IDLE"
-                  ? "CAMERA ĐANG Ở CHẾ ĐỘ CHỜ (IDLE)"
-                  : selectedDevice?.is_online
-                    ? "ĐANG KẾT NỐI LUỒNG HÌNH ẢNH VGA..."
-                    : "THIẾT BỊ ĐANG NGOẠI TUYẾN (OFFLINE)"}
+                {!selectedDevice?.is_online ? "Camera ngoại tuyến" : currentMode === "IDLE" ? "Camera đang tạm dừng"
+                  : lost ? "Chưa nhận được hình ảnh" : "Đang kết nối camera…"}
               </p>
-              <p className="mt-1 max-w-sm text-[12px] text-paper-400">
-                {currentMode === "IDLE"
-                  ? "Chọn LIVE_PREVIEW để căn chỉnh góc máy & test AI, hoặc ATTENDANCE để bắt đầu chấm công."
-                  : "Đang chờ khung hình đầu tiên qua WebSocket /ws/kiosk."}
+              <p className="mt-1 max-w-sm text-sm text-paper-400">
+                {!selectedDevice?.is_online ? "Kiểm tra nguồn và Wi-Fi của camera."
+                  : currentMode === "IDLE" ? "Chọn Xem thử để căn chỉnh hoặc Chấm công để ghi nhận."
+                  : lost ? "Kiểm tra kết nối camera và thử lại." : "Đang chờ hình ảnh đầu tiên."}
               </p>
+              {lost && isStreaming && currentMode !== "ENROLL" && selectedDevice?.is_online &&
+                <button type="button" className="btn-primary mt-3" disabled={sendingCmd}
+                  onClick={() => sendMode(currentMode)}>Thử lại</button>}
+
             </div>
           )}
 
@@ -1506,7 +1334,7 @@ export default function KioskPage({
 
           {/* Công tắc Sub-mode (LIVE_PREVIEW) */}
           {currentMode === "LIVE_PREVIEW" && (
-            <div className="absolute left-1/2 top-3 z-20 flex -translate-x-1/2 items-center rounded-pill border border-paper-400/80 bg-paper-50/92 p-0.5 shadow-elev-2 backdrop-blur-md">
+            <div className="absolute left-1/2 top-3 z-20 flex -translate-x-1/2 whitespace-nowrap items-center rounded-pill border border-paper-400/80 bg-paper-50/92 p-0.5 shadow-elev-2 backdrop-blur-md">
               <button
                 type="button"
                 onClick={() => changeSubmode("RECOG_TEST")}
@@ -1517,7 +1345,7 @@ export default function KioskPage({
                 }`}
               >
                 <ScanFace className="h-3.5 w-3.5" />
-                Test Nhận diện
+                Nhận diện
               </button>
               <button
                 type="button"
@@ -1529,192 +1357,39 @@ export default function KioskPage({
                 }`}
               >
                 <ShieldCheck className="h-3.5 w-3.5" />
-                Test Anti-Spoof
+                Chống giả
               </button>
             </div>
           )}
 
-          {/* Overlay hướng dẫn thử thách (chỉ khi ATTENDANCE) & kim đo Cosine */}
-          {(overlay?.boxes || []).map((box, idx) => {
-            const b = asBoxEx(box);
-            const [x1, y1, x2] = b.bbox;
-            const { w, h } = frameSizeRef.current || { w: 640, h: 480 };
-            const cxPct = (((x1 + x2) / 2) / w) * 100;
-            const topPct = (Math.max(8, y1 - 102) / h) * 100;
-            const rightPct = (Math.min(w - 16, x2 + 8) / w) * 100;
-            const boxTopPct = (Math.max(8, y1) / h) * 100;
-
-            return (
-              <React.Fragment key={`${b.track_id ?? idx}`}>
-                {currentMode === "ATTENDANCE" &&
-                  (b.state === "LIVENESS_CHALLENGE" || b.state === "WAIT_FRONTAL") && (
-                    <div
-                      className="pointer-events-none absolute z-10 -translate-x-1/2"
-                      style={{ left: `${cxPct}%`, top: `${topPct}%` }}
-                    >
-                      <LivenessArrowWidget
-                        dir={b.arrow_dir || b.target_action || "STRAIGHT"}
-                        instruction={b.instruction}
-                        remainingSec={b.remaining_sec}
-                        timeoutSec={b.timeout_sec}
-                      />
-                    </div>
-                  )}
-                {b.match_score != null && (b.state === "DONE" || currentMode === "LIVE_PREVIEW") && (
-                  <div
-                    className="pointer-events-none absolute z-10 rounded-sm border border-paper-400/90 bg-paper-50/92 px-1.5 py-0.5 shadow-elev-1 backdrop-blur-sm"
-                    style={{ left: `${Math.min(82, rightPct)}%`, top: `${boxTopPct}%` }}
-                  >
-                    <NeedleGauge value={b.match_score} size={56} label="" />
-                  </div>
-                )}
-              </React.Fragment>
-            );
-          })}
-
-          {/* HUD 4 GÓC */}
-          <div className="pointer-events-none absolute left-4 top-3 z-10 flex items-center gap-2 rounded-xs bg-graphite/80 px-2.5 py-1 text-paper-50 backdrop-blur-sm">
-            <span
-              className={`h-2 w-2 rounded-full ${
-                currentMode === "ATTENDANCE"
-                  ? "bg-accent animate-lens-flare"
-                  : currentMode === "LIVE_PREVIEW"
-                    ? "bg-info"
-                    : "border border-paper-300 bg-transparent"
-              }`}
-            />
-            <span className="font-mono-num text-[11px] font-bold tracking-wider uppercase">
-              {currentMode === "ATTENDANCE"
-                ? "REC"
-                : currentMode === "LIVE_PREVIEW"
-                  ? "PREVIEW"
-                  : currentMode}
-            </span>
-            <span className="font-mono-num text-[12px] text-paper-300">{timecode}</span>
-          </div>
-
-          <div className="pointer-events-none absolute right-4 top-3 z-10 rounded-xs bg-graphite/80 px-2.5 py-1 font-mono-num text-[12px] text-paper-50 backdrop-blur-sm">
-            FPS {overlay?.fps != null ? overlay.fps.toFixed(1) : "—"} ·{" "}
-            {overlay?.latency_ms != null ? `${Math.round(overlay.latency_ms)}ms` : "—"} · {faceCount}/3 mặt
-          </div>
-
-          <div className="pointer-events-none absolute bottom-3 left-4 z-10 rounded-xs bg-graphite/80 px-2.5 py-1 font-mono-num text-[12px] text-paper-50 backdrop-blur-sm">
-            {activeDeviceId} · {selectedDevice?.wifi_rssi != null ? `${selectedDevice.wifi_rssi} dBm` : "RSSI —"}
-          </div>
-
-          <div className="pointer-events-none absolute bottom-3 right-4 z-10 rounded-xs bg-graphite/80 px-2.5 py-1 font-mono-num text-[12px] text-paper-50 backdrop-blur-sm">
-            RTT {rttWebMs != null ? `${rttWebMs}ms` : "—"} · Render {renderMs != null ? `${renderMs}ms` : "—"}
-          </div>
-
-          {/* Fullscreen: giữ dải đo nhỏ sát đáy */}
-          {isFullscreen && currentMode === "LIVE_PREVIEW" && primaryBox && (
-            <div className="pointer-events-none absolute bottom-3 left-1/2 z-10 flex -translate-x-1/2 items-center gap-4 rounded-md border border-paper-400/90 bg-paper-50/92 px-3.5 py-1.5 shadow-elev-2 backdrop-blur-md">
-              {submode === "RECOG_TEST" ? (
-                <>
-                  <span className="font-mono-num text-[12px] font-bold text-graphite">
-                    YAW {(primaryBox.yaw ?? 0).toFixed(1)}° · PITCH {(primaryBox.pitch ?? 0).toFixed(1)}°
-                  </span>
-                  <span className="rounded-xs bg-graphite px-2 py-0.5 font-mono-num text-[11px] font-bold text-[#FFD600]">
-                    {DIR_LABEL_VI[primaryArrowDir]}
-                  </span>
-                </>
-              ) : (
-                <>
-                  <SpectrometerBar score={primarySpoofScore ?? undefined} width={180} />
-                  <span className="font-mono-num text-[13px] font-bold text-graphite">
-                    {primarySpoofScore != null ? primarySpoofScore.toFixed(3) : "—"}
-                  </span>
-                </>
-              )}
-            </div>
+          {overlay && !overlay.boxes.length && !overlay.preparing && currentMode === "ATTENDANCE" && (
+            <p className="absolute bottom-5 inset-x-6 rounded-md bg-black/75 p-2 text-center text-white">
+              {overlay.face_count ? "Vui lòng tiến lại gần camera" : "Đứng trước camera và nhìn thẳng"}
+            </p>
+          )}
+          {currentMode === "LIVE_PREVIEW" && (
+            <p className="absolute bottom-1 left-1 rounded bg-black/75 px-2 py-1 text-xs text-white">Xem thử · Không ghi chấm công</p>
           )}
         </div>
       </div>
 
-      {/* Dải khí cụ đo RIÊNG dưới ống ngắm khi LIVE_PREVIEW */}
-      {!isFullscreen && currentMode === "LIVE_PREVIEW" && (
-        <div className="optical-card flex min-h-[70px] w-full max-w-[1040px] flex-wrap items-center justify-between gap-4 px-5 py-2">
-          {!primaryBox ? (
-            <div className="flex w-full items-center justify-between text-[13px] text-graphite-2">
-              <span>Đưa khuôn mặt vào khung hình (hỗ trợ tối đa 3 người cùng lúc, mặt ≥ 70×70px).</span>
-              <span className="font-mono-num text-[11px] text-graphite-3">
-                {submode === "SPOOF_TEST"
-                  ? `Ngưỡng: Fake < ${primaryFakeTh.toFixed(2)} · Real ≥ ${primaryRealTh.toFixed(2)}`
-                  : "Mũi tên 360° co giãn mượt · Deadzone ổn định"}
-              </span>
-            </div>
-          ) : submode === "RECOG_TEST" ? (
-            <>
-              <div className="flex items-center gap-5">
-                <ProtractorArc angle={primaryBox.yaw ?? 0} label="YAW" size={84} />
-                <ProtractorArc angle={primaryBox.pitch ?? 0} label="PITCH" size={84} />
-              </div>
-              <div className="flex items-center gap-3">
-                <div className="rounded-sm border border-paper-400 bg-paper-200 px-3 py-1.5 text-center">
-                  <div className="font-mono-num text-[10px] font-semibold uppercase tracking-wider text-graphite-3">
-                    Hướng mũi
-                  </div>
-                  <div className="font-mono-num text-[15px] font-bold text-graphite">
-                    {DIR_LABEL_VI[primaryArrowDir]}
-                  </div>
-                </div>
-                <div className="text-right font-mono-num text-[11px] text-graphite-2">
-                  <div>Match: {primaryBox.match_score != null ? primaryBox.match_score.toFixed(3) : "—"}</div>
-                  <div className="text-graphite-3">Landmark: {primaryBox.landmarks?.length ?? 0} pts</div>
-                </div>
-              </div>
-            </>
-          ) : (
-            <>
-              <div className="flex items-center gap-4">
-                <SpectrometerBar score={primarySpoofScore ?? undefined} width={240} />
-                <div className="flex flex-col">
-                  <span className="font-mono-num text-[10px] font-semibold uppercase tracking-wider text-graphite-3">
-                    Độ tin cậy Anti-Spoof (Real)
-                  </span>
-                  <div className="flex items-baseline gap-2">
-                    <span className="font-mono-num text-[20px] font-bold text-graphite">
-                      {primarySpoofScore != null ? primarySpoofScore.toFixed(3) : "--"}
-                    </span>
-                    <span className="font-mono-num text-[12px] text-graphite-2">
-                      {primarySpoofScore != null ? `(${Math.round(primarySpoofScore * 100)}%)` : ""}
-                    </span>
-                    {primarySpoofKind && (
-                      <span
-                        className={`rounded-xs px-2 py-0.5 font-mono-num text-[11px] font-bold text-white ${
-                          primarySpoofKind === "REAL"
-                            ? "bg-[#16794C]"
-                            : primarySpoofKind === "SPOOF"
-                              ? "bg-[#C2272D]"
-                              : "bg-[#B86B00]"
-                        }`}
-                      >
-                        {primarySpoofKind}
-                      </span>
-                    )}
-                  </div>
-                </div>
-              </div>
-              <div className="flex items-center gap-3 font-mono-num text-[12px] text-graphite-2">
-                <div className="rounded-sm border border-paper-400 bg-paper-200 px-3 py-1.5 text-center">
-                  <div className="text-[10px] uppercase tracking-wider text-graphite-3">Ngưỡng chỉnh</div>
-                  <div className="font-semibold text-graphite">
-                    Fake &lt; {primaryFakeTh.toFixed(2)} · Real ≥ {primaryRealTh.toFixed(2)}
-                  </div>
-                </div>
-                <div className="rounded-sm border border-paper-400 bg-paper-200 px-3 py-1.5 text-center">
-                  <div className="text-[10px] uppercase tracking-wider text-graphite-3">Hướng mũi</div>
-                  <div className="font-bold text-graphite">{DIR_LABEL_VI[primaryArrowDir]}</div>
-                </div>
-              </div>
-            </>
-          )}
+      {!isFullscreen && overlay && (
+        <div className="flex flex-wrap items-center justify-between gap-2 w-full max-w-[1040px] text-xs">
+          <span>{MODE_LABEL[currentMode]} · {timecode}</span>
+          {diagnostics && <span className="font-mono-num">
+            {faceCount} mặt · {overlay.fps?.toFixed(1) ?? "—"} FPS · Xử lý {overlay.latency_ms?.toFixed(0) ?? "—"} ms
+            {primaryBox?.match_score != null && ` · Tương đồng ${primaryBox.match_score.toFixed(3)}`}
+            {primarySpoofScore != null && currentMode === "LIVE_PREVIEW" && ` · Điểm người thật ${primarySpoofScore.toFixed(3)}`}
+          </span>}
+          <button type="button" onClick={() => setDiagnostics(v => !v)} className="underline">
+            {diagnostics ? "Ẩn thông số" : "Xem thông số"}
+          </button>
         </div>
       )}
 
       {/* Thanh điều khiển 64px bên dưới ống ngắm */}
       {!isFullscreen && (
-        <div className="optical-card flex h-16 w-full max-w-[1040px] items-center justify-between gap-4 px-4">
+        <div className="optical-card flex flex-wrap min-h-16 w-full max-w-[1040px] items-center justify-between gap-2 px-4 py-2">
           <div className="flex items-center gap-2.5">
             <span
               className={`h-2.5 w-2.5 rounded-full ${
@@ -1738,9 +1413,9 @@ export default function KioskPage({
           <div className="flex items-center rounded-pill border border-paper-400 bg-paper-200 p-1">
             {(
               [
-                { mode: "IDLE", label: "IDLE" },
-                { mode: "LIVE_PREVIEW", label: "LIVE PREVIEW" },
-                { mode: "ATTENDANCE", label: "ATTENDANCE" },
+                { mode: "IDLE", label: "Tạm dừng" },
+                { mode: "LIVE_PREVIEW", label: "Xem thử" },
+                { mode: "ATTENDANCE", label: "Chấm công" },
               ] as Array<{ mode: DeviceMode; label: string }>
             ).map((item) => {
               const active = currentMode === item.mode;
@@ -1748,7 +1423,7 @@ export default function KioskPage({
                 <button
                   key={item.mode}
                   type="button"
-                  disabled={sendingCmd}
+                  disabled={sendingCmd || !selectedDevice?.is_online}
                   onClick={() => sendMode(item.mode)}
                   className={`rounded-pill px-3.5 py-1.5 font-mono-num text-[11px] font-semibold transition-all duration-std ease-std ${
                     active

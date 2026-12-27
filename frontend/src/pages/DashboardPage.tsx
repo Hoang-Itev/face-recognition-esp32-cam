@@ -415,7 +415,7 @@ export default function DashboardPage({
                       {cam.device_id}
                     </span>
                     <span className="rounded-xs bg-paper-200 px-1 font-mono-num text-[10px] text-graphite-2">
-                      {cam.mode}
+                      {{IDLE:"Tạm dừng", LIVE_PREVIEW:"Xem thử", ATTENDANCE:"Chấm công", ENROLL:"Đăng ký"}[cam.mode]}
                     </span>
                   </div>
                   <div className="mt-0.5 flex items-center gap-2 text-[11px] text-graphite-3">
@@ -454,7 +454,7 @@ export default function DashboardPage({
             <OpticalEmptyState
               variant="viewfinder"
               title="Chưa có lượt chấm công nào"
-              description="Khi ESP32-CAM ở chế độ ATTENDANCE nhận diện thành công, lượt chấm công sẽ tự động xuất hiện tại đây."
+              description="Các lượt mới sẽ hiển thị khi camera ở chế độ chấm công."
               actionLabel="Mở màn hình Kiosk"
               onAction={() => onNavigate("kiosk")}
             />
@@ -471,11 +471,11 @@ export default function DashboardPage({
 
                 const spoofChip =
                   log.spoof_status === "REAL" ? (
-                    <StatusChip kind="success" label="REAL" />
+                    <StatusChip kind="success" label="Người thật" />
                   ) : log.spoof_status === "NEED_REVIEW" ? (
                     <StatusChip kind="warn-outline" label="CẦN DUYỆT" />
                   ) : log.spoof_status === "SPOOF_DETECTED" ? (
-                    <StatusChip kind="danger" label="SPOOF" />
+                    <StatusChip kind="danger" label="Nghi giả mạo" />
                   ) : log.spoof_status === "SKIPPED" ? (
                     <StatusChip kind="manual" label="THỦ CÔNG" />
                   ) : (
@@ -514,7 +514,7 @@ export default function DashboardPage({
                                   ? "accent"
                                   : "info"
                             }
-                            label={log.event_type}
+                            label={log.event_type === "CHECK_IN" ? "Vào" : log.event_type === "CHECK_OUT" ? "Ra" : "Tự động"}
                           />
                           {spoofChip}
                           {!log.is_valid && (
