@@ -71,19 +71,55 @@ static uint8_t* g_wsSendBuf = nullptr;
 static size_t g_wsSendBufCap = 0;
 
 // ---------------------------------------------------------------------------
-// Ring buffer 32 ô đo T_RTT_ESP, capture_fps & drop_rate
-// ---------------------------------------------------------------------------
-struct FrameMetricSlot {
-  uint32_t frame_seq = 0;
-  int64_t t_capture_us = 0;
-  int64_t t_send_us = 0;
-  bool valid = false;
-  bool acked = false;
+// Keep at most two JPEGs in flight: overlap upload with inference, never queue
+// a long burst behind a slow uplink. The server may process only the newest.
+struct StreamWindow {
+  uint32_t sent = 0, through = 0;
+  uint32_t progressMs = 0, sendMs[2] = {};
+  uint8_t slow = 0, fast = 0;
+  bool compress = false;
+
+  void reset() {
+    through = sent;  // keep sequence across reconnects and mode changes
+    slow = fast = 0;
+    compress = false;
+  }
+  uint32_t pending() const { return sent - through; }
+  bool stalled(uint32_t now) const {
+    return pending() && now - progressMs >= FRAME_ACK_TIMEOUT_MS;
+  }
+  uint32_t beginSend(uint32_t now) {
+    if (!pending()) progressMs = now;
+    ++sent;
+    sendMs[sent % 2] = now;
+    return sent;
+  }
+  uint32_t accept(uint32_t seq, uint32_t now, uint32_t& rtt) {
+    // Unsigned distance rejects old/duplicate ACKs, including at rollover.
+    const uint32_t advanced = seq - through;
+    if (!advanced || advanced > pending()) return 0;
+    through = seq;
+    progressMs = now;
+    rtt = now - sendMs[seq % 2];
+    return advanced;
+  }
+  void adapt(uint32_t rtt, float serverMs) {
+    // Residual includes transit, waits in queues and browser relay.
+    const float wait = rtt - serverMs;
+    if (!compress) {
+      slow = wait > 260 ? slow + 1 : 0;
+      if (slow >= 4) { compress = true; slow = 0; }
+    } else {
+      fast = wait < 145 ? fast + 1 : 0;
+      if (fast >= 30) { compress = false; fast = 0; }
+    }
+  }
 };
 
-static FrameMetricSlot g_ring[RING_BUF_SIZE];
-static uint32_t g_frameSeq = 0;
-
+static StreamWindow g_stream;
+static uint8_t g_quality = CAMERA_JPEG_QUALITY;
+static uint32_t g_winAcks = 0, g_maxSendMs = 0;
+static float g_serverTotalMs = 0;
 static float g_rttSamples[RING_BUF_SIZE];
 static uint8_t g_rttCount = 0;
 static uint8_t g_rttIdx = 0;
@@ -170,6 +206,8 @@ static void updateStatusBlink() {
 }
 
 static void resetMetricsWindow() {
+  g_winAcks = g_maxSendMs = 0;
+  g_serverTotalMs = 0;
   g_winSentFrames = 0;
   g_winDroppedFrames = 0;
   g_winStartUs = esp_timer_get_time();
@@ -275,6 +313,7 @@ static bool ensureWsBuffer(size_t needed) {
 static void onWsEvent(WStype_t type, uint8_t* payload, size_t length) {
   switch (type) {
     case WStype_CONNECTED:
+      g_stream.reset();
       g_wsConnected = true;
       LOGLN("[WS] Da ket noi camera stream");
       break;
@@ -289,20 +328,18 @@ static void onWsEvent(WStype_t type, uint8_t* payload, size_t length) {
       if (deserializeJson(doc, payload, length) != DeserializationError::Ok) {
         return;
       }
-      if (!doc["frame_seq"].isNull()) {
-        uint32_t ackSeq = doc["frame_seq"].as<uint32_t>();
-        FrameMetricSlot& slot = g_ring[ackSeq % RING_BUF_SIZE];
-        if (slot.valid && slot.frame_seq == ackSeq && !slot.acked) {
-          slot.acked = true;
-          int64_t nowUs = esp_timer_get_time();
-          float rttMs = (float)(nowUs - slot.t_send_us) / 1000.0f;
-          if (rttMs >= 0.0f && rttMs < 60000.0f) {
-            g_rttSamples[g_rttIdx] = rttMs;
-            g_rttIdx = (g_rttIdx + 1) % RING_BUF_SIZE;
-            if (g_rttCount < RING_BUF_SIZE) g_rttCount++;
-          }
-        }
-      }
+      if (!doc["frame_seq"].is<uint32_t>()) break;
+      uint32_t rtt = 0;
+      const uint32_t advanced = g_stream.accept(doc["frame_seq"].as<uint32_t>(), millis(), rtt);
+      if (!advanced) break;
+      g_winDroppedFrames += advanced - 1;
+      g_winAcks++;
+      const float serverMs = doc["t_server_ms"] | 0.0f;
+      g_serverTotalMs += serverMs;
+      if (g_mode == DeviceMode::LIVE_PREVIEW) g_stream.adapt(rtt, serverMs);
+      g_rttSamples[g_rttIdx] = rtt;
+      g_rttIdx = (g_rttIdx + 1) % RING_BUF_SIZE;
+      if (g_rttCount < RING_BUF_SIZE) g_rttCount++;
       break;
     }
 
@@ -325,7 +362,7 @@ static void startWebSocket() {
 #endif
   g_ws.onEvent(onWsEvent);
   g_ws.setReconnectInterval(3000);
-  g_ws.enableHeartbeat(15000, 3000, 2);
+  g_ws.enableHeartbeat(15000, 6000, 2);
   g_wsEnabled = true;
   g_wsConnected = false;
   LOGF("[WS] Bat dau mo ket noi %s:%d\n", SERVER_HOST, SERVER_PORT);
@@ -336,19 +373,30 @@ static void stopWebSocket() {
   g_ws.disconnect();
   g_wsEnabled = false;
   g_wsConnected = false;
-  // Xóa trạng thái ô chưa ack để không tính nhầm drop khi quay lại IDLE
-  for (uint8_t i = 0; i < RING_BUF_SIZE; i++) {
-    g_ring[i].valid = false;
-    g_ring[i].acked = false;
+  g_stream.reset();
+}
+
+static void updateJpegQuality() {
+  const uint8_t target = (g_mode == DeviceMode::LIVE_PREVIEW && g_stream.compress)
+                         ? PREVIEW_JPEG_QUALITY : CAMERA_JPEG_QUALITY;
+  if (target == g_quality) return;
+  sensor_t* sensor = esp_camera_sensor_get();
+  if (sensor && sensor->set_quality(sensor, target) == 0) {
+    g_quality = target;
+    LOGF("[CAM] JPEG quality=%u\n", (unsigned)target);
   }
-  LOGLN("[WS] Da dong ket noi (IDLE)");
 }
 
 static void applyDeviceMode(DeviceMode newMode) {
   if (newMode == DeviceMode::IDLE && g_mode != DeviceMode::IDLE) {
     g_idleSinceMs = millis();
   }
+  if (g_mode != newMode) {
+    g_stream.reset();
+    resetMetricsWindow();
+  }
   g_mode = newMode;
+  updateJpegQuality();
   if (g_mode == DeviceMode::IDLE) {
     // No reconnects while idle. Reuse an established TLS session on a quick return.
     if (!g_wsConnected || WS_IDLE_GRACE_MS == 0) stopWebSocket();
@@ -361,7 +409,13 @@ static void applyDeviceMode(DeviceMode newMode) {
 static void streamOneFrame() {
   if (g_mode == DeviceMode::IDLE || !g_wsEnabled || !g_wsConnected) return;
   unsigned long nowMs = millis();
-  if (nowMs - g_lastFrameMs < FRAME_INTERVAL_MS) return;
+  if (g_stream.stalled(nowMs)) {
+    LOGLN("[WS] Qua han ACK, mo lai luong anh");
+    g_ws.disconnect();  // library retries after its reconnect interval
+    return;
+  }
+  if (g_stream.pending() >= 2 || nowMs - g_lastFrameMs < FRAME_INTERVAL_MS) return;
+  updateJpegQuality();
   g_lastFrameMs = nowMs;
 
   int64_t tCapUs = esp_timer_get_time();
@@ -372,35 +426,30 @@ static void streamOneFrame() {
   }
 
   size_t packetLen = 8 + fb->len;
-  if (!ensureWsBuffer(packetLen)) {
+  if (!ensureWsBuffer(WEBSOCKETS_MAX_HEADER_SIZE + packetLen)) {
+    LOGF("[WARN] Thieu bo dem JPEG (%u bytes)\n", (unsigned)fb->len);
     esp_camera_fb_return(fb);
-    LOGF("[WARN] Anh JPEG qua lon (%u bytes)\n", (unsigned)fb->len);
     return;
   }
 
-  uint32_t seq = ++g_frameSeq;
-  uint32_t tCapMs = (uint32_t)(tCapUs / 1000ULL);
-  writeU32LE(g_wsSendBuf, seq);
-  writeU32LE(g_wsSendBuf + 4, tCapMs);
-  memcpy(g_wsSendBuf + 8, fb->buf, fb->len);
+  // Reserve the library's header inside reusable PSRAM. The application
+  // payload remains <uint32 seq, uint32 capture_ms, JPEG> little-endian.
+  uint8_t* packet = g_wsSendBuf + WEBSOCKETS_MAX_HEADER_SIZE;
+  writeU32LE(packet + 4, (uint32_t)(tCapUs / 1000ULL));
+  memcpy(packet + 8, fb->buf, fb->len);
   esp_camera_fb_return(fb);
 
-  FrameMetricSlot& slot = g_ring[seq % RING_BUF_SIZE];
-  if (slot.valid && !slot.acked) {
-    g_winDroppedFrames++;
-  }
-  slot.frame_seq = seq;
-  slot.t_capture_us = tCapUs;
-  slot.t_send_us = esp_timer_get_time();
-  slot.valid = true;
-  slot.acked = false;
-
-  bool sent = g_ws.sendBIN(g_wsSendBuf, packetLen);
+  const uint32_t start = millis();
+  writeU32LE(packet, g_stream.beginSend(start));
+  const bool sent = g_ws.sendBIN(g_wsSendBuf, packetLen, true);
+  const uint32_t elapsed = millis() - start;
+  if (elapsed > g_maxSendMs) g_maxSendMs = elapsed;
   if (sent) {
     g_winSentFrames++;
   } else {
-    slot.valid = false;
     g_winDroppedFrames++;
+    LOGLN("[WS] Gui JPEG that bai, mo lai luong anh");
+    g_ws.disconnect();
   }
 }
 
@@ -445,7 +494,12 @@ static void publishTelemetry() {
   doc["rtt_p50_ms"] = roundf(rttP50 * 100.0f) / 100.0f;
   doc["drop_rate"] = roundf(dropRate * 1000.0f) / 1000.0f;
 
-  char out[384];
+  doc["ack_fps"] = winSec > 0.2f ? roundf(100.0f * g_winAcks / winSec) / 100.0f : 0.0f;
+  doc["server_avg_ms"] = g_winAcks ? roundf(g_serverTotalMs / g_winAcks) : 0;
+  doc["send_max_ms"] = g_maxSendMs;
+  doc["jpeg_q"] = g_quality;
+  doc["max_block_kb"] = ESP.getMaxAllocHeap() / 1024;
+  char out[512];
   size_t n = serializeJson(doc, out, sizeof(out));
   g_mqtt.publish(g_topicTelemetry.c_str(), (const uint8_t*)out, n, false);
   LOGF("[TELEMETRY] %s\n", out);
@@ -573,9 +627,11 @@ static void configureTimeDNS(bool publicFirst) {
   if (publicFirst || !static_cast<uint32_t>(primary)) {
     if (static_cast<uint32_t>(primary) && primary != google) {
       setDNS(ESP_NETIF_DNS_BACKUP, primary);
+    } else {
+      setDNS(ESP_NETIF_DNS_BACKUP, cloudflare);
     }
     setDNS(ESP_NETIF_DNS_MAIN, google);
-    setDNS(ESP_NETIF_DNS_FALLBACK, cloudflare);
+    setDNS(ESP_NETIF_DNS_FALLBACK, WiFi.dnsIP(1) == cloudflare ? IPAddress(8, 8, 4, 4) : cloudflare);
   } else {
     // Some hotspots only supply one DNS address. Avoid an empty middle slot.
     if (!static_cast<uint32_t>(WiFi.dnsIP(1))) {
@@ -711,17 +767,48 @@ static void ensureWifiConnected() {
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 }
 
+static uint8_t g_networkFailures = 0;
+static uint32_t g_retryDelayMs = MQTT_RETRY_MS;
+
+static void scheduleMqttRetry(bool transportFailed) {
+  if (mqttNetClient.connected()) mqttNetClient.stop();
+  g_lastMqttRetryMs = millis();
+  if (transportFailed) g_networkFailures++;
+  else g_networkFailures = 0;
+  if (g_networkFailures >= 3) {
+    // Refresh DHCP/DNS on a wedged hotspot without resetting the board.
+    LOGLN("[WIFI] Ket noi cloud loi 3 lan, xin lai DHCP");
+    g_networkFailures = 0;
+    WiFi.disconnect(false);
+    g_lastWifiRetryMs = millis();
+    g_retryDelayMs = MQTT_RETRY_MS;
+  } else if (g_retryDelayMs < 24000UL) {
+    g_retryDelayMs *= 2;
+  }
+}
+
 static void ensureMqttConnected() {
   if (WiFi.status() != WL_CONNECTED) return;
   if (g_mqtt.connected()) return;
 
+  // Always free the second TLS socket before reconnecting the control plane.
+  stopWebSocket();
 #ifdef USE_CLOUD_TLS
   if (!g_timeSynced) return;
 #endif
 
   unsigned long now = millis();
-  if (now - g_lastMqttRetryMs < MQTT_RETRY_MS) return;
-  g_lastMqttRetryMs = now;
+  if (now - g_lastMqttRetryMs < g_retryDelayMs) return;
+#ifdef USE_CLOUD_TLS
+  IPAddress broker;
+  if (!WiFi.hostByName(MQTT_HOST, broker) || !static_cast<uint32_t>(broker)) {
+    LOGLN("[DNS] Khong phan giai duoc MQTT host");
+    configureTimeDNS(true);
+    scheduleMqttRetry(true);
+    return;
+  }
+  // Keep the hostname in setServer for SNI and certificate validation.
+#endif
 
   String clientId = String("esp32-") + DEVICE_ID;
   const char* lwtPayload = "{\"status\":\"OFFLINE\"}";
@@ -739,21 +826,26 @@ static void ensureMqttConnected() {
   );
 
   if (connected) {
+    g_networkFailures = 0;
+    g_retryDelayMs = MQTT_RETRY_MS;
     LOGLN("[MQTT] Ket noi thanh cong");
     g_mqtt.subscribe(g_topicCommand.c_str(), 1);
     g_mqtt.subscribe(g_topicFeedback.c_str(), 1);
-    // Báo ONLINE retained + đẩy telemetry ngay để đồng bộ mode=IDLE sau reboot
+    // Publish the actual mode, including after a network reconnect.
     g_mqtt.publish(g_topicStatus.c_str(), "{\"status\":\"ONLINE\"}", true);
     publishTelemetry();
     g_lastTelemetryMs = millis();
   } else {
-    LOGF("[MQTT] Loi ket noi rc=%d\n", g_mqtt.state());
+    const int state = g_mqtt.state();
+    LOGF("[MQTT] rc=%d | free=%u KB | block=%u KB\n", state,
+         ESP.getFreeHeap() / 1024, ESP.getMaxAllocHeap() / 1024);
 #ifdef USE_CLOUD_TLS
     char tlsErr[128] = {0};
     int errCode = mqttNetClient.lastError(tlsErr, sizeof(tlsErr));
-    LOGF("[TLS] err=%d (%s) | free_heap=%u KB\n",
-         errCode, tlsErr, (unsigned)(ESP.getFreeHeap() / 1024));
+    // A positive value can be a previous socket descriptor on Arduino-ESP32.
+    if (errCode < 0) LOGF("[TLS] err=%d (%s)\n", errCode, tlsErr);
 #endif
+    scheduleMqttRetry(state == MQTT_CONNECT_FAILED || state == MQTT_CONNECTION_TIMEOUT);
   }
 }
 
@@ -792,6 +884,7 @@ void setup() {
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
 #ifdef USE_CLOUD_TLS
+  mqttNetClient.setHandshakeTimeout(10);
   mqttNetClient.setCACert(AWS_ROOT_CA);
   mqttNetClient.setCertificate(AWS_DEVICE_CERT);
   mqttNetClient.setPrivateKey(AWS_PRIVATE_KEY);
@@ -800,6 +893,7 @@ void setup() {
   g_mqtt.setServer(MQTT_HOST, MQTT_PORT);
   g_mqtt.setBufferSize(MQTT_BUFFER_BYTES);
   g_mqtt.setKeepAlive(MQTT_KEEPALIVE_SEC);
+  g_mqtt.setSocketTimeout(8);
   g_mqtt.setCallback(onMqttMessage);
 
   // Luôn boot ở trạng thái IDLE (không mở WebSocket)
@@ -811,15 +905,17 @@ void setup() {
 }
 
 void loop() {
-  ensureWifiConnected();
+  if (WiFi.status() != WL_CONNECTED) {
+    stopWebSocket();
+    if (g_mqtt.connected()) mqttNetClient.stop();
+    ensureWifiConnected();
+  }
   #ifdef USE_CLOUD_TLS
     ensureTimeSynced();
   #endif
   ensureMqttConnected();
 
-  if (g_mqtt.connected()) {
-    g_mqtt.loop();
-  }
+  const bool controlReady = g_mqtt.connected() && g_mqtt.loop();
 
   if (g_pendingSnapshot) {
     g_pendingSnapshot = false;
@@ -830,21 +926,24 @@ void loop() {
     ESP.restart();
   }
 
-  if (g_wsEnabled && g_mode == DeviceMode::IDLE &&
-      (!g_wsConnected || WiFi.status() != WL_CONNECTED ||
-       millis() - g_idleSinceMs >= WS_IDLE_GRACE_MS)) {
+  if (WiFi.status() != WL_CONNECTED || !controlReady) {
+    stopWebSocket();
+  } else if (g_mode != DeviceMode::IDLE) {
+    if (!g_wsEnabled) startWebSocket();
+  } else if (!g_wsConnected || millis() - g_idleSinceMs >= WS_IDLE_GRACE_MS) {
     stopWebSocket();
   }
-  if (g_wsEnabled && WiFi.status() == WL_CONNECTED) {
+  if (g_wsEnabled) {
     g_ws.loop();
     streamOneFrame();
   }
 
   unsigned long now = millis();
-  if (g_mqtt.connected() && (now - g_lastTelemetryMs >= TELEMETRY_INTERVAL_MS)) {
+  if (controlReady && (now - g_lastTelemetryMs >= TELEMETRY_INTERVAL_MS)) {
     g_lastTelemetryMs = now;
     publishTelemetry();
   }
 
   updateStatusBlink();
+  delay(1);  // Let network tasks run even while the ACK window is full.
 }

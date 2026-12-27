@@ -38,9 +38,11 @@
 
 // --- Chu kỳ vận hành & Đo lường ---
 #define TELEMETRY_INTERVAL_MS    30000UL         // Heartbeat 30s
-#define MQTT_KEEPALIVE_SEC       15              // LWT kích hoạt OFFLINE < 45s khi mất điện
+#define MQTT_KEEPALIVE_SEC       30              // Dành thêm thời gian cho WSS khi mạng chậm
 #define MQTT_BUFFER_BYTES        1024
-#define FRAME_INTERVAL_MS        100UL           // ~10 FPS mục tiêu trên LAN
+#define FRAME_INTERVAL_MS        100UL           // Tối đa 10 FPS, giảm theo phản hồi của cloud
+#define FRAME_ACK_TIMEOUT_MS     8000UL          // Không có tiến triển thì mở lại WSS
+#define PREVIEW_JPEG_QUALITY     15              // Nén thêm chỉ khi LIVE_PREVIEW nghẽn mạng
 #define RING_BUF_SIZE            32              // Ring buffer 32 ô tính T_RTT_ESP & drop_rate
 #define WS_SEND_BUF_INIT_BYTES   (96 * 1024)     // Buffer tái sử dụng trong PSRAM (chống phân mảnh heap)
 #define WS_SEND_BUF_MAX_BYTES    (200 * 1024)
