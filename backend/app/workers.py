@@ -15,6 +15,7 @@ Chạy CLI:
 from __future__ import annotations
 
 import asyncio
+from app.telegram_delivery import caption, queued
 import csv
 import html
 import inspect
@@ -197,20 +198,24 @@ async def _process_single_spoof_row(
 
         t_db0 = time.perf_counter()
         async with pool.acquire() as conn:
-            await conn.execute(
+            updated = await conn.fetchrow(
                 """
                 UPDATE attendance_logs
                 SET spoof_status = $2,
                     spoof_score = $3,
-                    is_valid = $4,
+                    is_valid = is_valid AND $4,
                     spoof_checked_at = NOW()
-                WHERE id = $1;
+                WHERE id = $1 AND spoof_status = 'PENDING'
+                RETURNING is_valid;
                 """,
                 log_id,
                 new_status,
                 score,
                 new_valid,
             )
+        if not updated:
+            return True
+        new_valid = updated["is_valid"]
         t_db_update_ms = (time.perf_counter() - t_db0) * 1000.0
         t_worker_ms = (time.perf_counter() - t_row_start) * 1000.0
         wait_ms = float(t_sqs_wait_ms) if t_sqs_wait_ms is not None else 0.0
@@ -235,16 +240,12 @@ async def _process_single_spoof_row(
         vio_id = None
         if vio_type is not None:
             notified = False
-            if vio_type == "SPOOF_ATTEMPT" and tg_spoof_enabled:
-                local_ts = row["scanned_at"].astimezone(VN_TZ).strftime("%H:%M:%S %d/%m/%Y")
-                msg = (
-                    f"Cảnh báo giả mạo (SPOOF_ATTEMPT)\n"
-                    f"Nhân viên: {row['full_name']} ({row['employee_code']})\n"
-                    f"Camera: {row['device_code'] or 'N/A'}\n"
-                    f"real_score: {score:.3f} (ngưỡng fake < {fake_th})\n"
-                    f"Thời gian: {local_ts}"
-                )
-                notified = await _notify_telegram(notify_client, "SPOOF_ATTEMPT", msg, image_bytes=raw_bytes)
+            enabled = vio_type == "SPOOF_ATTEMPT" and tg_spoof_enabled
+            job = queued(notify_client, enabled)
+            if enabled and not job:
+                person = f"{row['full_name']} ({row['employee_code']})"
+                msg = caption(vio_type, row["device_code"], row["scanned_at"], person)
+                notified = await _notify_telegram(notify_client, vio_type, msg, image_bytes=raw_bytes)
 
             vio = await create_violation(
                 pool,
@@ -256,6 +257,7 @@ async def _process_single_spoof_row(
                 work_date=row["work_date"],
                 s3_key=s3_key,
                 details={
+                    **job,
                     "spoof_score": round(score, 4),
                     "match_score": float(row["match_score"]) if row["match_score"] is not None else None,
                     "real_threshold": real_th,

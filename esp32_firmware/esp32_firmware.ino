@@ -49,6 +49,7 @@ static String g_topicFeedback;
 
 static PubSubClient g_mqtt(mqttNetClient);
 static WebSocketsClient g_ws;
+static unsigned long g_idleSinceMs = 0;
 static bool g_wsEnabled = false;
 static bool g_wsConnected = false;
 
@@ -343,9 +344,13 @@ static void stopWebSocket() {
 }
 
 static void applyDeviceMode(DeviceMode newMode) {
+  if (newMode == DeviceMode::IDLE && g_mode != DeviceMode::IDLE) {
+    g_idleSinceMs = millis();
+  }
   g_mode = newMode;
   if (g_mode == DeviceMode::IDLE) {
-    stopWebSocket();
+    // No reconnects while idle. Reuse an established TLS session on a quick return.
+    if (!g_wsConnected || WS_IDLE_GRACE_MS == 0) stopWebSocket();
   } else {
     startWebSocket();
   }
@@ -353,7 +358,7 @@ static void applyDeviceMode(DeviceMode newMode) {
 }
 
 static void streamOneFrame() {
-  if (!g_wsEnabled || !g_wsConnected) return;
+  if (g_mode == DeviceMode::IDLE || !g_wsEnabled || !g_wsConnected) return;
   unsigned long nowMs = millis();
   if (nowMs - g_lastFrameMs < FRAME_INTERVAL_MS) return;
   g_lastFrameMs = nowMs;
@@ -548,7 +553,10 @@ static void onMqttMessage(char* topic, byte* payload, unsigned int length) {
 #ifdef USE_CLOUD_TLS
 static void ensureTimeSynced() {
   if (g_timeSynced || WiFi.status() != WL_CONNECTED) return;
-  if (!g_ntpStarted) {
+  static unsigned long lastSyncAttempt = 0;
+  if (!g_ntpStarted || millis() - lastSyncAttempt >= 30000UL) {
+    lastSyncAttempt = millis();
+    LOGF("[WIFI] IP %s | DNS %s\n", WiFi.localIP().toString().c_str(), WiFi.dnsIP().toString().c_str());
     configTime(7 * 3600, 0, "pool.ntp.org", "time.google.com");
     g_ntpStarted = true;
     LOGLN("[NTP] Dang dong bo thoi gian cho TLS...");
@@ -690,6 +698,11 @@ void loop() {
     ESP.restart();
   }
 
+  if (g_wsEnabled && g_mode == DeviceMode::IDLE &&
+      (!g_wsConnected || WiFi.status() != WL_CONNECTED ||
+       millis() - g_idleSinceMs >= WS_IDLE_GRACE_MS)) {
+    stopWebSocket();
+  }
   if (g_wsEnabled && WiFi.status() == WL_CONNECTED) {
     g_ws.loop();
     streamOneFrame();

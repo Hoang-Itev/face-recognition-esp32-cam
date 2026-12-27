@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState, useRef } from "react";
 import {
   AlertTriangle,
   CameraOff,
@@ -35,33 +35,33 @@ const VIO_TYPE_META: Record<
   { label: string; desc: string; chipKind: "danger" | "warn-outline" | "warn" | "info" | "muted" }
 > = {
   SPOOF_ATTEMPT: {
-    label: "Giả mạo khuôn mặt (Spoof)",
-    desc: "MiniFASNetV2 phát hiện điểm thật thấp hơn ngưỡng giả mạo. Công đã bị tạm giữ/hủy.",
+    label: "Nghi giả mạo",
+    desc: "Đối chiếu ảnh camera với hồ sơ nhân viên trước khi quyết định tính công.",
     chipKind: "danger",
   },
   NEED_REVIEW: {
-    label: "Nghi ngờ — Cần duyệt mắt",
-    desc: "Điểm MiniFASNetV2 rơi vào vùng xám giữa ngưỡng giả và thật. Cần quản trị viên đối chiếu ảnh.",
+    label: "Cần kiểm tra",
+    desc: "Chưa thể kết luận từ ảnh camera. Vui lòng kiểm tra lượt chấm công.",
     chipKind: "warn-outline",
   },
   ACTIVE_LIVENESS_FAILED: {
-    label: "Trượt thử thách xoay đầu",
-    desc: "Người đứng trước camera không hoàn thành thử thách Active Liveness trong thời gian quy định.",
+    label: "Hết thời gian xác thực",
+    desc: "Người đứng trước camera không hoàn thành động tác được yêu cầu trong thời gian quy định.",
     chipKind: "warn",
   },
   UNKNOWN_FACE: {
     label: "Khuôn mặt người lạ",
-    desc: "Không khớp bất kỳ nhân viên nào vượt ngưỡng Cosine trên hệ thống.",
+    desc: "Chưa tìm thấy nhân viên phù hợp trong danh sách đã đăng ký.",
     chipKind: "info",
   },
   MISSING_CHECKOUT: {
-    label: "Quên chấm công ra",
+    label: "Thiếu giờ ra",
     desc: "Nhân viên có lượt vào hợp lệ nhưng không ghi nhận lượt ra trong ca làm việc.",
     chipKind: "warn",
   },
   CAMERA_OFFLINE: {
     label: "Camera mất kết nối",
-    desc: "Thiết bị ESP32-CAM quá thời gian heartbeat không gửi tín hiệu về máy chủ.",
+    desc: "Máy chủ mất liên lạc với camera. Hãy kiểm tra nguồn và Wi-Fi.",
     chipKind: "muted",
   },
 };
@@ -82,6 +82,10 @@ export default function ViolationsPage({
 
   const [statusFilter, setStatusFilter] = useState<ViolationStatus | "">("OPEN");
   const [typeFilter, setTypeFilter] = useState<ViolationType | "">("");
+  const [page, setPage] = useState(0);
+  const [more, setMore] = useState(false);
+  const [zoom, setZoom] = useState("");
+  const requestId = useRef(0);
   const [items, setItems] = useState<Violation[]>([]);
   const [selectedId, setSelectedId] = useState<string>("");
   const [loading, setLoading] = useState(true);
@@ -91,21 +95,22 @@ export default function ViolationsPage({
 
   const fetchList = useCallback(
     async (silent = false) => {
+      const id = ++requestId.current;
       if (!silent) setLoading(true);
       try {
         const [filtered, openAll] = await Promise.all([
           api.listViolations({
             status: statusFilter,
-            type: typeFilter,
+            type: typeFilter, offset: page * 50, limit: 51,
           }),
-          api.listViolations({ status: "OPEN" }),
+          api.countOpen(),
         ]);
-        setItems(filtered);
-        onOpenCountChange(openAll.length);
-        setSelectedId((prev) => {
-          if (prev && filtered.some((x) => x.id === prev)) return prev;
-          return filtered[0]?.id || "";
-        });
+        if (id !== requestId.current) return;
+        setMore(filtered.length > 50);
+        const rows = filtered.slice(0,50);
+        setItems(rows);
+        onOpenCountChange(openAll);
+        setSelectedId(prev => rows.some(x => x.id === prev) ? prev : rows[0]?.id || "");
       } catch (err) {
         toast.push(
           "error",
@@ -113,10 +118,10 @@ export default function ViolationsPage({
           err instanceof ApiError ? err.message : undefined
         );
       } finally {
-        setLoading(false);
+        if (id === requestId.current) setLoading(false);
       }
     },
-    [statusFilter, typeFilter, onOpenCountChange, toast]
+    [statusFilter, typeFilter, onOpenCountChange, toast, page]
   );
 
   useEffect(() => {
@@ -127,7 +132,7 @@ export default function ViolationsPage({
     if (!liveEvent) return;
     if (
       liveEvent.event_type === "VIOLATION_CREATED" ||
-      liveEvent.event_type === "SPOOF_UPDATED"
+      liveEvent.event_type === "VIOLATION_REVIEWED" || liveEvent.event_type === "DEVICE_STATUS"
     ) {
       fetchList(true);
     }
@@ -140,6 +145,7 @@ export default function ViolationsPage({
 
   // Reset ghi chú khi đổi mục đang xem
   useEffect(() => {
+    setZoom("");
     setReviewNote(selected?.review_note || "");
     setCheckoutTime("17:30");
   }, [selected?.id]);
@@ -208,8 +214,8 @@ export default function ViolationsPage({
       {/* Header + Bộ lọc */}
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <p className="type-caption text-graphite-3">BÀN SOI ĐỐI CHIẾU & KIỂM DUYỆT · PHÍM J / K</p>
-          <h1 className="type-h1 mt-0.5 text-graphite">Vi phạm & Cần duyệt</h1>
+          <p className="type-caption text-graphite-3">ĐỐI CHIẾU HÌNH ẢNH</p>
+          <h1 className="type-h1 mt-0.5 text-graphite">Cảnh báo và xét duyệt</h1>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
@@ -227,7 +233,7 @@ export default function ViolationsPage({
               <button
                 key={tab.label}
                 type="button"
-                onClick={() => setStatusFilter(tab.value)}
+                onClick={() => {setPage(0); setStatusFilter(tab.value);}}
                 className={`rounded-pill px-3 py-1 text-[12px] font-semibold transition-all duration-fast ${
                   statusFilter === tab.value
                     ? "bg-graphite text-paper-50"
@@ -242,10 +248,10 @@ export default function ViolationsPage({
           <select
             aria-label="Lọc theo loại vi phạm"
             value={typeFilter}
-            onChange={(e) => setTypeFilter(e.target.value as ViolationType | "")}
+            onChange={(e) => {setPage(0); setTypeFilter(e.target.value as ViolationType | "");}}
             className="optical-input py-1.5 text-[13px]"
           >
-            <option value="">Tất cả 6 loại vi phạm</option>
+            <option value="">Tất cả cảnh báo</option>
             {(Object.keys(VIO_TYPE_META) as ViolationType[]).map((k) => (
               <option key={k} value={k}>
                 {VIO_TYPE_META[k].label}
@@ -269,7 +275,9 @@ export default function ViolationsPage({
               HÀNG ĐỢI ({items.length})
             </span>
             <span className="font-mono-num text-[11px] text-graphite-3">
-              J ↓ · K ↑
+              <button className="mr-3 disabled:opacity-40" disabled={!page || loading} onClick={() => setPage(page-1)}>Trước</button>
+              Trang {page+1}
+              <button className="ml-3 disabled:opacity-40" disabled={!more || loading} onClick={() => setPage(page+1)}>Sau</button>
             </span>
           </div>
 
@@ -327,7 +335,7 @@ export default function ViolationsPage({
                         )}
                         <span
                           className={`absolute -right-1 -top-1 h-2.5 w-2.5 rounded-full ring-2 ring-paper-50 ${sevColor}`}
-                          title={`Mức độ: ${v.severity}`}
+                          title={meta.label}
                         />
                       </div>
 
@@ -339,13 +347,13 @@ export default function ViolationsPage({
                           <RelativeTime iso={v.created_at} className="shrink-0 text-[11px] text-graphite-3" />
                         </div>
                         <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                          <StatusChip kind={meta.chipKind} label={v.type} />
+                          <StatusChip kind={meta.chipKind} label={meta.label} />
                           {v.status !== "OPEN" && renderStatusChip(v.status)}
                         </div>
                         <p className="mt-1 font-mono-num text-[11px] text-graphite-3">
                           {v.work_date}
                           {v.device_code ? ` · ${v.device_code}` : ""}
-                          {v.spoof_score != null ? ` · Real ${v.spoof_score.toFixed(2)}` : ""}
+
                         </p>
                       </div>
                     </button>
@@ -362,7 +370,7 @@ export default function ViolationsPage({
             <OpticalEmptyState
               variant="viewfinder"
               title="Chọn một mục để đối chiếu"
-              description="Ảnh hiện trường, chỉ số Cosine, điểm MiniFASNetV2 và các nút quyết định sẽ hiển thị tại đây."
+              description="Chọn cảnh báo trong danh sách để xem thông tin chi tiết."
             />
           ) : (
             <div className="space-y-5">
@@ -384,7 +392,7 @@ export default function ViolationsPage({
                             : "bg-info-soft text-info"
                       }`}
                     >
-                      {selected.severity}
+                      {selected.severity === "HIGH" ? "Cao" : selected.severity === "MEDIUM" ? "Vừa" : "Thấp"}
                     </span>
                   </div>
                   <h2 className="type-h2 mt-2 text-graphite">
@@ -408,72 +416,41 @@ export default function ViolationsPage({
                 </div>
               </div>
 
-              {/* Khu vực đối chiếu ảnh song song (nếu có ảnh) */}
-              {selected.type !== "CAMERA_OFFLINE" && selected.type !== "MISSING_CHECKOUT" ? (
-                <div className="grid grid-cols-2 gap-4">
-                  <div className="overflow-hidden rounded-md border border-paper-400 bg-paper-200">
-                    <div className="flex items-center justify-between border-b border-paper-400 bg-paper-100 px-3 py-1.5">
-                      <span className="type-caption text-graphite-2">ẢNH HIỆN TRƯỜNG (CAMERA)</span>
-                      <span className="font-mono-num text-[10px] text-graphite-3">
-                        {selected.device_code || "ESP32"}
-                      </span>
-                    </div>
-                    <div className="aspect-[4/3] overflow-hidden bg-[#141311]">
-                      <AuthImage
-                        key={`${selected.id}-img`}
-                        src={selected.image_url}
-                        alt="Ảnh hiện trường"
-                        fallbackText="NO IMG"
-                        className="h-full w-full"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="overflow-hidden rounded-md border border-paper-400 bg-paper-200">
-                    <div className="flex items-center justify-between border-b border-paper-400 bg-paper-100 px-3 py-1.5">
-                      <span className="type-caption text-graphite-2">ẢNH HỒ SƠ GỐC (ENROLL)</span>
-                      <span className="font-mono-num text-[10px] text-graphite-3">
-                        {selected.employee_code || "UNKNOWN"}
-                      </span>
-                    </div>
-                    <div className="aspect-[4/3] overflow-hidden bg-paper-200">
-                      <AuthImage
-                        key={`${selected.id}-avatar`}
-                        src={selected.avatar_url}
-                        alt="Ảnh hồ sơ nhân viên"
-                        fallbackText={selected.full_name || "?"}
-                        className="h-full w-full"
-                      />
-                    </div>
-                  </div>
+              {selected.type === "CAMERA_OFFLINE" || selected.type === "MISSING_CHECKOUT" ? (
+                <div className="rounded-md border border-paper-400 bg-paper-100 p-4">
+                  {selected.type === "CAMERA_OFFLINE" ? (
+                    <p>{selected.status === "RESOLVED" ? "Sự cố đã đóng" : "Mất kết nối"} · {selected.device_code || "Camera"}</p>
+                  ) : (
+                    <p>{String(selected.details?.shift_name || "Ca làm việc")} · Giờ vào {selected.details?.check_in_at
+                      ? formatVnDateTime(String(selected.details.check_in_at)) : "chưa rõ"}</p>
+                  )}
                 </div>
               ) : (
-                <div className="rounded-md border border-paper-400 bg-paper-100 p-4">
-                  <div className="flex items-center gap-2 text-graphite">
-                    {selected.type === "CAMERA_OFFLINE" ? (
-                      <CameraOff className="h-5 w-5 text-danger" />
-                    ) : (
-                      <Clock className="h-5 w-5 text-warn" />
-                    )}
-                    <span className="font-semibold">Thông số sự kiện</span>
-                  </div>
-                  <pre className="mt-2 overflow-x-auto rounded-sm bg-paper-50 p-3 font-mono-num text-[12px] text-graphite-2">
-                    {JSON.stringify(selected.details || {}, null, 2)}
-                  </pre>
+                <div className={selected.avatar_url ? "grid grid-cols-2 gap-4" : "grid grid-cols-1"}>
+                  {[[selected.image_url, "Ảnh camera"], [selected.avatar_url, "Ảnh hồ sơ"]].map(([src, title], index) =>
+                    !src && index === 1 ? null : (
+                      <button key={String(title)} type="button" disabled={!src} onClick={() => setZoom(src || "")}
+                        className="overflow-hidden rounded-md border border-paper-400 bg-paper-100 text-left">
+                        <p className="p-2 text-xs">{title}{src ? " · Xem ảnh lớn" : " · Không có ảnh"}</p>
+                        {src && <div className="flex h-64 items-center justify-center bg-graphite">
+                          <AuthImage key={src} src={src} alt={title || "Ảnh"} className="max-h-full max-w-full !object-contain" />
+                        </div>}
+                      </button>
+                    ))}
                 </div>
               )}
-
-              {/* Khí cụ đo chỉ số AI (Cosine + MiniFASNetV2) */}
-              {(selected.match_score != null || selected.spoof_score != null) && (
-                <div className="flex flex-wrap items-center justify-around gap-4 rounded-md border border-paper-400 bg-paper-100/70 px-4 py-3">
-                  {selected.match_score != null && (
-                    <NeedleGauge value={selected.match_score} threshold={0.55} size={92} label="COSINE MATCH" />
-                  )}
-                  {selected.spoof_score != null && (
-                    <SpectrometerBar score={selected.spoof_score} width={260} />
-                  )}
+              {zoom && (
+                <div className="fixed inset-0 z-[150] flex items-center justify-center bg-black/85"
+                  role="dialog" aria-label="Ảnh đối chiếu" onClick={() => setZoom("")}
+                  onKeyDown={e => { if (e.key === "Escape") setZoom(""); }}>
+                  <button type="button" autoFocus className="absolute right-6 top-6 text-white" onClick={() => setZoom("")}>Đóng</button>
+                  <AuthImage key={zoom} src={zoom} alt="Ảnh đối chiếu" className="max-h-[85vh] max-w-[95vw] !object-contain" />
                 </div>
               )}
+              {selected.log_is_valid != null && <p className="text-sm">
+                {!selected.log_is_valid ? "Lượt này không được tính công." :
+                  selected.status === "OPEN" ? "Lượt này đang được tạm tính." : "Lượt này được tính công."}
+              </p>}
 
               {/* Nếu đã duyệt trước đó, hiển thị nhật ký kiểm toán */}
               {selected.status !== "OPEN" ? (
@@ -528,7 +505,7 @@ export default function ViolationsPage({
                             handleReview("CONFIRM_VIOLATION", {
                               confirmTitle: "Xác nhận giả mạo & hủy công?",
                               confirmBody:
-                                "Lượt chấm công liên quan sẽ bị đánh dấu không hợp lệ (is_valid=false).",
+                                "Lượt chấm công liên quan sẽ bị đánh dấu không hợp lệ.",
                               destructive: true,
                             })
                           }

@@ -303,18 +303,13 @@ function StudioShell({
                         }
                         toast.push(
                             vtype === "SPOOF_ATTEMPT" || vtype === "CAMERA_OFFLINE" ? "error" : "warn",
-                            `Vi phạm mới: ${vtype}`,
+                            ({
+                                SPOOF_ATTEMPT: "Nghi giả mạo", CAMERA_OFFLINE: "Camera mất kết nối",
+                                NEED_REVIEW: "Cần kiểm tra lượt chấm công", UNKNOWN_FACE: "Chưa nhận ra khuôn mặt",
+                                MISSING_CHECKOUT: "Thiếu giờ ra", ACTIVE_LIVENESS_FAILED: "Hết thời gian xác thực",
+                            } as Record<string, string>)[vtype] || "Cảnh báo mới",
                             eventObj.payload.device_id ? `Camera ${eventObj.payload.device_id}` : undefined
                         );
-                    } else if (parsed.event_type === "SPOOF_UPDATED") {
-                        const st = String(eventObj.payload.spoof_status || "");
-                        if (st === "SPOOF_DETECTED") {
-                            opticalSound.spoofAlert();
-                            setOpenViolationsCount((c) => c + 1);
-                        } else if (st === "NEED_REVIEW") {
-                            opticalSound.tick();
-                            setOpenViolationsCount((c) => c + 1);
-                        }
                     }
                 } catch {
                     // Bỏ qua frame text không phải JSON

@@ -7,6 +7,7 @@ REST API đầy đủ (/api/v1/* + webhook /internal/events) và 2 service nghi�
 from __future__ import annotations
 
 import asyncio
+import base64
 import csv
 import hmac
 import io
@@ -47,6 +48,7 @@ from app.ai_pipeline import compute_arrow_direction
 from app.config import VN_TZ, get_config, get_default_settings
 from app.db import (
     create_attendance_log,
+    create_violation,
     get_absent_employees,
     get_all_settings,
     get_daily_timesheets,
@@ -248,6 +250,17 @@ class _EnrollSession:
     counts: dict[str, int] = field(default_factory=dict)
     pending_pose: str | None = None
     pending_streak: int = 0
+    saving: bool = False
+
+
+@dataclass
+class _Preview:
+    employee_id: uuid.UUID
+    previous: str
+    started_at: float
+    token: str = field(default_factory=lambda: uuid.uuid4().hex)
+    previous_submode: str = "RECOG_TEST"
+
 
 
 
@@ -317,6 +330,35 @@ class EnrollManager:
         self._ws_manager = ws_manager
         self.timeout_sec = float(timeout_sec)
         self._sessions: dict[str, _EnrollSession] = {}
+        self.previews: dict[str, _Preview] = {}
+        # Serialize the duplicate check + write across cameras and uploads in this API.
+        self.save_lock = asyncio.Lock()
+
+    def verify_preview(self, device_id, employee_id, token):
+        preview = self.previews.get(device_id)
+        if preview and (preview.employee_id != employee_id or preview.token != token):
+            raise HTTPException(409, "Camera đang được dùng để đăng ký nhân viên khác")
+        if token and not preview:
+            raise HTTPException(409, "Phiên xem trước đã kết thúc. Vui lòng mở lại camera.")
+        return preview
+
+    async def set_mode(self, device_id: str, mode: str) -> None:
+        if self._db_pool is not None:
+            async with self._db_pool.acquire() as conn:
+                await conn.execute("UPDATE devices SET mode = $2 WHERE device_id = $1;", device_id, mode)
+        if self._ws_manager is not None:
+            self._ws_manager.observe_mode(device_id, mode)
+        if self._mqtt_handler is not None:
+            await self._mqtt_handler.dispatch_command(device_id, "SET_MODE", mode=mode)
+
+    async def release(self, device_id: str) -> None:
+        preview = self.previews.get(device_id)
+        if preview and self._ws_manager:
+            self._ws_manager.preview_submodes[device_id] = preview.previous_submode
+        await self.set_mode(device_id, preview.previous if preview else "IDLE")
+        self.drop_session(device_id)
+        self.previews.pop(device_id, None)
+
 
     def get_session(self, device_id: str) -> _EnrollSession | None:
         return self._sessions.get(device_id)
@@ -434,7 +476,7 @@ class EnrollManager:
         else:
             pose_type = _classify_enroll_pose(yaw, pitch, enroll_angles)
             needed_count = STANDARD_POSE_TARGETS.get(pose_type or "", 0)
-            needs_pose = pose_type is not None and sess.counts.get(pose_type, 0) < needed_count
+            needs_pose = pose_type == self._next_needed_pose(sess) and needed_count > 0
 
         captured = False
         if needs_pose and pose_type is not None:
@@ -471,7 +513,9 @@ class EnrollManager:
         elif sess.free_mode:
             instruction = f"Giữ mặt ổn định ({len(sess.captured)}/{ENROLL_TOTAL_IMAGES})"
         else:
-            instruction = f"Vui lòng {POSE_LABELS_VI.get(nxt or 'FRONTAL', nxt)} ({len(sess.captured)}/{ENROLL_TOTAL_IMAGES})"
+            instruction = ("Giữ yên" if needs_pose and not captured else
+                           "Giữ mặt nhìn thẳng" if nxt == "FRONTAL" and captured else
+                           POSE_LABELS_VI.get(nxt or "FRONTAL", "nhìn thẳng").capitalize())
 
         return {
             "captured": captured,
@@ -506,17 +550,12 @@ class EnrollManager:
         expired_devices = [
             dev_id
             for dev_id, sess in self._sessions.items()
-            if (ts - sess.started_at) >= self.timeout_sec
+            if not sess.saving and (ts - sess.started_at) >= self.timeout_sec
         ]
+        expired_devices.extend(k for k, p in self.previews.items()
+                               if k not in self._sessions and ts - p.started_at >= 600)
         for dev_id in expired_devices:
-            self._sessions.pop(dev_id, None)
-            if self._ws_manager is not None:
-                self._ws_manager.device_modes[dev_id] = "IDLE"
-            if self._db_pool is not None:
-                async with self._db_pool.acquire() as conn:
-                    await conn.execute("UPDATE devices SET mode = 'IDLE' WHERE device_id = $1;", dev_id)
-            if self._mqtt_handler is not None:
-                await self._mqtt_handler.dispatch_command(dev_id, "SET_MODE", mode="IDLE")
+            await self.release(dev_id)
         return expired_devices
 
 
@@ -635,7 +674,7 @@ class AttendanceService:
         # 3. Upload ảnh 2.7x -> ghi DB -> đẩy Queue & WS Dashboard
         s3_key = None
         if crop_27x_bgr is not None and crop_27x_bgr.size > 0:
-            jpeg_bytes = await asyncio.to_thread(_encode_jpeg, crop_27x_bgr)
+            jpeg_bytes = await asyncio.to_thread(_encode_jpeg, crop_27x_bgr, 96)
             s3_key = f"attendance/{wd.isoformat()}/{emp_uuid}_{uuid.uuid4().hex}.jpg"
             await asyncio.to_thread(self.storage.put_bytes, s3_key, jpeg_bytes, "image/jpeg")
 
@@ -667,6 +706,18 @@ class AttendanceService:
                 await asyncio.to_thread(self.queue.send_spoof_job, job_payload)
             except Exception as exc:
                 logger.warning("Lỗi enqueue spoof job: %s", exc)
+                # A lost queue acknowledgement must not leave an unreviewable pending scan.
+                if get_config().queue_backend == "sqs":
+                    changed = await self.db_pool.fetchval(
+                        """UPDATE attendance_logs SET spoof_status='NEED_REVIEW'
+                           WHERE id=$1 AND spoof_status='PENDING' RETURNING id""", log_row["id"])
+                    if changed:
+                        vio = await create_violation(
+                            self.db_pool, violation_type="NEED_REVIEW", severity="MEDIUM",
+                            employee_id=emp_uuid, device_uuid=dev_uuid, attendance_log_id=changed,
+                            work_date=wd, s3_key=s3_key, details={"reason": "QUEUE_UNAVAILABLE"})
+                        await self.ws_manager.broadcast_dashboard(
+                            "VIOLATION_CREATED", {"id": str(vio["id"]), "type": "NEED_REVIEW"})
 
         await self.ws_manager.broadcast_dashboard(
             "ATTENDANCE_RECORDED",
@@ -683,7 +734,7 @@ class AttendanceService:
         )
         return {
             "status": "RECORDED",
-            "message": f"Đã chấm công cho {emp['full_name']}",
+            "message": f"{emp['full_name']} · Đã ghi nhận lúc {ts.astimezone(VN_TZ):%H:%M:%S}",
             "attendance_id": log_row["id"],
         }
 
@@ -988,12 +1039,14 @@ async def revoke_employee_template(
     return {"status": "REVOKED", "employee_id": str(employee_id), "removed_files": len(keys_to_delete)}
 
 class _EnrollStartBody(BaseModel):
+    preview_token: str | None = None
     device_id: str
     free_mode: bool = False
     force: bool = False
 
 
 class _EnrollDeviceBody(BaseModel):
+    preview_token: str | None = None
     device_id: str
 
 
@@ -1158,6 +1211,57 @@ async def _commit_enroll_samples(
     }
 
 
+@router.post("/employees/{employee_id}/enroll/preview")
+async def enroll_preview(employee_id: uuid.UUID, body: _EnrollStartBody, request: Request,
+                         _: str = Depends(require_admin)):
+    state = request.app.state
+    mgr = state.enroll_manager
+    code = body.device_id
+    dev = await get_device_by_code(state.db_pool, code)
+    if not dev or not await state.db_pool.fetchval("SELECT 1 FROM employees WHERE id=$1", employee_id):
+        raise HTTPException(404, "Không tìm thấy camera hoặc nhân viên")
+    if body.preview_token and code in mgr.previews:
+        # Retake without briefly putting the device back into attendance mode.
+        preview = mgr.verify_preview(code, employee_id, body.preview_token)
+        session = mgr.get_session(code)
+        if session and session.saving:
+            raise HTTPException(409, "Đang lưu ảnh đăng ký")
+        mgr.drop_session(code)
+        preview.started_at = mgr._clock()
+        state.ws_manager.preview_submodes[code] = "RECOG_TEST"
+        await mgr.set_mode(code, "LIVE_PREVIEW")
+        return {"preview_token": preview.token, "previous": preview.previous}
+    if mgr.get_session(code) or code in mgr.previews or dev["mode"] == "ENROLL":
+        raise HTTPException(409, "Camera đang được dùng để đăng ký")
+    if dev["mode"] == "ATTENDANCE" and not body.force:
+        raise HTTPException(409, {"requires_confirmation": True, "message": "Tạm dừng chấm công để đăng ký?"})
+    preview = _Preview(employee_id, dev["mode"], mgr._clock(),
+                       previous_submode=state.ws_manager.preview_submodes.get(code, "RECOG_TEST"))
+    mgr.previews[code] = preview
+    state.ws_manager.preview_submodes[code] = "RECOG_TEST"
+    try:
+        await mgr.set_mode(code, "LIVE_PREVIEW")
+    except Exception:
+        await mgr.release(code)
+        raise
+    return {"preview_token": preview.token, "previous": preview.previous}
+
+
+@router.post("/employees/{employee_id}/enroll/samples")
+async def enroll_samples(employee_id: uuid.UUID, body: _EnrollDeviceBody, request: Request,
+                         _: str = Depends(require_admin)):
+    # Only the enrolling operator can fetch the actual seven in-memory samples.
+    mgr = request.app.state.enroll_manager
+    mgr.verify_preview(body.device_id, employee_id, body.preview_token)
+    sess = mgr.get_session(body.device_id)
+    if not sess or sess.employee_id != employee_id or len(sess.captured) != ENROLL_TOTAL_IMAGES:
+        raise HTTPException(409, "Chưa đủ ảnh hoặc phiên đã kết thúc")
+    def thumbnails():
+        return ["data:image/jpeg;base64," + base64.b64encode(_encode_jpeg(s.crop_27x_bgr)).decode("ascii")
+                for s in sess.captured]
+    return await asyncio.to_thread(thumbnails)
+
+
 @router.post("/employees/{employee_id}/enroll/start")
 async def enroll_start(
     employee_id: uuid.UUID,
@@ -1192,11 +1296,15 @@ async def enroll_start(
         )
 
     request.app.state.settings_cache = await get_all_settings(pool)
+    enroll_mgr.verify_preview(body.device_id, employee_id, body.preview_token)
+    if enroll_mgr.get_session(body.device_id):
+        raise HTTPException(409, "Camera đang được dùng để đăng ký")
     enroll_mgr.start_session(body.device_id, employee_id, body.free_mode)
-    ws_manager.device_modes[body.device_id] = "ENROLL"
-    async with pool.acquire() as conn:
-        await conn.execute("UPDATE devices SET mode = 'ENROLL' WHERE id = $1;", dev["id"])
-    await mqtt_handler.dispatch_command(body.device_id, "SET_MODE", mode="ENROLL")
+    try:
+        await enroll_mgr.set_mode(body.device_id, "ENROLL")
+    except Exception:
+        await enroll_mgr.release(body.device_id)
+        raise
     return {
         "status": "STARTED",
         "device_id": body.device_id,
@@ -1229,15 +1337,18 @@ async def enroll_confirm(
             detail=f"Chưa đủ {ENROLL_TOTAL_IMAGES} ảnh (hiện có {len(sess.captured)})",
         )
 
-    settings = await get_all_settings(pool)
-    match_th = float(settings.get("match_threshold", 0.55))
-    result = await _commit_enroll_samples(pool, storage, employee_id, sess.captured, match_th)
-
-    enroll_mgr.drop_session(body.device_id)
-    ws_manager.device_modes[body.device_id] = "IDLE"
-    async with pool.acquire() as conn:
-        await conn.execute("UPDATE devices SET mode = 'IDLE' WHERE device_id = $1;", body.device_id)
-    await mqtt_handler.dispatch_command(body.device_id, "SET_MODE", mode="IDLE")
+    enroll_mgr.verify_preview(body.device_id, employee_id, body.preview_token)
+    if sess.saving:
+        raise HTTPException(409, "Đang lưu ảnh đăng ký")
+    sess.saving = True
+    try:
+        settings = await get_all_settings(pool)
+        match_th = float(settings.get("match_threshold", 0.55))
+        async with enroll_mgr.save_lock:
+            result = await _commit_enroll_samples(pool, storage, employee_id, sess.captured, match_th)
+        await enroll_mgr.release(body.device_id)
+    finally:
+        sess.saving = False
     return {"status": "SAVED", "employee_id": str(employee_id), **result}
 
 
@@ -1254,12 +1365,11 @@ async def enroll_cancel(
     ws_manager = request.app.state.ws_manager
 
     sess = enroll_mgr.get_session(body.device_id)
-    if sess is not None and sess.employee_id == employee_id:
-        enroll_mgr.drop_session(body.device_id)
-    ws_manager.device_modes[body.device_id] = "IDLE"
-    async with pool.acquire() as conn:
-        await conn.execute("UPDATE devices SET mode = 'IDLE' WHERE device_id = $1;", body.device_id)
-    await mqtt_handler.dispatch_command(body.device_id, "SET_MODE", mode="IDLE")
+    preview = enroll_mgr.verify_preview(body.device_id, employee_id, body.preview_token)
+    if sess and (sess.employee_id != employee_id or sess.saving):
+        raise HTTPException(409, "Không thể hủy phiên này")
+    if sess or preview:
+        await enroll_mgr.release(body.device_id)
     return {"status": "CANCELLED", "device_id": body.device_id}
 
 
@@ -1320,7 +1430,8 @@ async def enroll_upload(
             )
         )
 
-    result = await _commit_enroll_samples(pool, storage, employee_id, samples, match_th)
+    async with request.app.state.enroll_manager.save_lock:
+        result = await _commit_enroll_samples(pool, storage, employee_id, samples, match_th)
     return {"status": "SAVED", "employee_id": str(employee_id), **result}
 
 
@@ -1451,11 +1562,14 @@ async def send_device_command(
     mqtt_handler = request.app.state.mqtt_handler
     ws_manager = request.app.state.ws_manager
 
+    mgr = request.app.state.enroll_manager
+    if body.mode and (mgr.get_session(code) or code in mgr.previews):
+        raise HTTPException(409, "Camera đang đăng ký khuôn mặt. Hãy kết thúc phiên trước.")
     kwargs: dict[str, Any] = {}
     action = "SET_FLASH" if body.action == "FLASH" else body.action
     if body.mode is not None:
         kwargs["mode"] = body.mode
-        ws_manager.device_modes[code] = body.mode
+        ws_manager.observe_mode(code, body.mode)
         async with pool.acquire() as conn:
             await conn.execute("UPDATE devices SET mode = $2 WHERE id = $1;", dev["id"], body.mode)
     if body.preview_submode is not None:
@@ -1538,12 +1652,31 @@ async def device_offline_history(
 # ---------------------------------------------------------------------------
 # 5. Attendance, Timesheets, Absent, Manual & CSV Export (Tab 3)
 # ---------------------------------------------------------------------------
+def display_day_status(status: str, work_date: date) -> str:
+    now = datetime.now(VN_TZ)
+    if status == "MISSING_CHECKOUT" and work_date == now.date() and (now.hour, now.minute) < (23, 55):
+        return "IN_PROGRESS"
+    return status
+
+
+DAY_LABELS = {
+    "IN_PROGRESS": "Chưa ghi nhận giờ ra", "MISSING_CHECKOUT": "Thiếu giờ ra",
+    "MISSING_CHECKIN": "Thiếu giờ vào", "WEEKEND_OT": "Tăng ca ngày nghỉ",
+    "PRESENT": "Đủ lượt", "LATE": "Đi trễ", "EARLY_LEAVE": "Về sớm",
+    "LATE_AND_EARLY": "Đi trễ và về sớm",
+}
+
+
 @router.get("/attendance/logs")
 async def list_attendance_logs(
     request: Request,
     from_date: date | None = None,
     to_date: date | None = None,
     employee_id: uuid.UUID | None = None,
+    camera: str | None = None,
+    search: str | None = None,
+    offset: int = Query(0, ge=0),
+    limit: int = Query(500, ge=1, le=500),
     _: str = Depends(require_admin),
 ):
     pool: asyncpg.Pool = request.app.state.db_pool
@@ -1558,19 +1691,40 @@ async def list_attendance_logs(
     if employee_id:
         vals.append(employee_id)
         conds.append(f"al.employee_id = ${len(vals)}")
+    if camera == "__MANUAL__":
+        conds.append("al.is_manual")
+    elif camera:
+        vals.append(camera)
+        conds.append(f"d.device_id = ${len(vals)}")
+    if search and search.strip():
+        vals.append(search.strip())
+        conds.append(f"""strpos(lower(concat_ws(' ', e.full_name, e.employee_code, d.device_id,
+                        al.manual_note)), lower(${len(vals)}::text)) > 0""")
+    vals.extend([limit, offset])
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             f"""
-            SELECT al.*, e.employee_code, e.full_name, d.device_id AS device_code
-            FROM attendance_logs al
-            JOIN employees e ON e.id = al.employee_id
-            LEFT JOIN devices d ON d.id = al.device_id
-            WHERE {' AND '.join(conds)}
-            ORDER BY al.scanned_at DESC
-            LIMIT 500;
-            """,
-            *vals,
-        )
+            WITH page AS (
+              SELECT al.*, e.employee_code, e.full_name, d.device_id AS device_code
+              FROM attendance_logs al
+              JOIN employees e ON e.id = al.employee_id
+              LEFT JOIN devices d ON d.id = al.device_id
+              WHERE {' AND '.join(conds)}
+              ORDER BY al.scanned_at DESC, al.id DESC
+              LIMIT ${len(vals)-1} OFFSET ${len(vals)}
+            )
+            SELECT p.*, CASE
+              WHEN NOT p.is_valid THEN NULL
+              WHEN p.scanned_at=t.check_in_at AND p.event_type IN ('AUTO','CHECK_IN') THEN 'CHECK_IN'
+              WHEN p.scanned_at=t.check_out_at AND p.event_type IN ('AUTO','CHECK_OUT') THEN 'CHECK_OUT'
+              ELSE 'INTERMEDIATE' END AS day_role,
+              t.check_out_at IS NOT NULL AS has_checkout,
+              (SELECT v.status FROM violations v WHERE v.attendance_log_id=p.id
+                ORDER BY v.created_at DESC LIMIT 1) AS review_status
+            FROM page p LEFT JOIN v_daily_timesheets t
+              ON t.employee_id=p.employee_id AND t.work_date=p.work_date
+            ORDER BY p.scanned_at DESC, p.id DESC
+            """, *vals)
     return [_serialize_row(dict(r), request.app.state.storage) for r in rows]
 
 
@@ -1584,33 +1738,20 @@ async def list_timesheets(
     _: str = Depends(require_admin),
 ):
     pool: asyncpg.Pool = request.app.state.db_pool
-    if from_date and to_date:
-        async with pool.acquire() as conn:
-            if department:
-                rows = await conn.fetch(
-                    """
-                    SELECT * FROM v_daily_timesheets
-                    WHERE work_date BETWEEN $1 AND $2 AND department = $3
-                    ORDER BY work_date DESC, employee_code ASC;
-                    """,
-                    from_date,
-                    to_date,
-                    department,
-                )
-            else:
-                rows = await conn.fetch(
-                    """
-                    SELECT * FROM v_daily_timesheets
-                    WHERE work_date BETWEEN $1 AND $2
-                    ORDER BY work_date DESC, employee_code ASC;
-                    """,
-                    from_date,
-                    to_date,
-                )
-        return [dict(r) for r in rows]
-
-    wd = work_date or from_date or datetime.now(VN_TZ).date()
-    return await get_daily_timesheets(pool, wd, department=department)
+    start = from_date or work_date or datetime.now(VN_TZ).date()
+    end = to_date or start
+    rows = await pool.fetch("""
+        SELECT t.*, EXISTS (
+            SELECT 1 FROM attendance_logs al WHERE al.employee_id=t.employee_id AND al.work_date=t.work_date
+              AND al.is_valid AND al.manual_by IS NULL AND (al.spoof_status='PENDING' OR
+                (al.spoof_status='NEED_REVIEW' AND NOT EXISTS (
+                    SELECT 1 FROM violations v WHERE v.attendance_log_id=al.id AND v.status='APPROVED_VALID')))
+        ) AS provisional
+        FROM v_daily_timesheets t WHERE work_date BETWEEN $1 AND $2
+          AND ($3::text IS NULL OR department=$3)
+        ORDER BY work_date DESC, employee_code ASC
+    """, start, end, department or None)
+    return [dict(r, display_status=display_day_status(r["status"], r["work_date"])) for r in rows]
 
 
 @router.get("/attendance/absent")
@@ -1667,52 +1808,25 @@ async def update_log_validity(
     admin_user: str = Depends(require_admin),
 ):
     pool: asyncpg.Pool = request.app.state.db_pool
-    async with pool.acquire() as conn:
-        target = await conn.fetchrow("SELECT * FROM attendance_logs WHERE id = $1;", log_id)
+    async with pool.acquire() as conn, conn.transaction():
+        target = await conn.fetchrow("SELECT * FROM attendance_logs WHERE id = $1 FOR UPDATE", log_id)
         if target is None:
             raise HTTPException(status_code=404, detail="Không tìm thấy bản ghi chấm công")
-
-        # Chặn hủy Check-in nếu trong cùng ngày vẫn còn lượt Check-out hợp lệ
         if target["is_valid"] and not body.is_valid and target["event_type"] != "CHECK_OUT":
-            same_day_valid = await conn.fetch(
-                """
-                SELECT id, event_type, scanned_at
-                FROM attendance_logs
-                WHERE employee_id = $1
-                  AND work_date = $2
-                  AND is_valid = TRUE
-                ORDER BY scanned_at ASC, id ASC;
-                """,
-                target["employee_id"],
-                target["work_date"],
-            )
-            has_blocking_checkout = False
-            if target["event_type"] == "CHECK_IN":
-                has_blocking_checkout = any(
-                    r["id"] != target["id"]
-                    and (
-                        r["event_type"] == "CHECK_OUT"
-                        or (r["event_type"] == "AUTO" and r["scanned_at"] > target["scanned_at"])
-                    )
-                    for r in same_day_valid
-                )
-            else:
-                # event_type == 'AUTO': lần lẻ (index 0, 2, ...) là Check-in -> không được hủy nếu còn lượt sau nó
-                idx = next((i for i, r in enumerate(same_day_valid) if r["id"] == target["id"]), -1)
-                has_blocking_checkout = idx >= 0 and (idx % 2 == 0) and (idx < len(same_day_valid) - 1)
-
-            if has_blocking_checkout:
-                raise HTTPException(
-                    status_code=400,
-                    detail="Không thể hủy Check-in khi vẫn còn lượt Check-out hợp lệ trong ngày. Vui lòng hủy Check-out trước.",
-                )
+            blocked = await conn.fetchval(
+                """SELECT EXISTS (SELECT 1 FROM v_daily_timesheets
+                    WHERE employee_id=$1 AND work_date=$2 AND check_in_at=$3
+                    AND check_out_at IS NOT NULL AND check_out_at <> check_in_at)""",
+                target["employee_id"], target["work_date"], target["scanned_at"])
+            if blocked:
+                raise HTTPException(400, "Vui lòng hủy lượt ra trước khi hủy lượt vào của ngày này.")
 
         row = await conn.fetchrow(
             """
             UPDATE attendance_logs
             SET is_valid = $2,
                 manual_by = $3,
-                manual_note = COALESCE($4, manual_note)
+                manual_note = COALESCE(NULLIF(concat_ws(' · ', manual_note, NULLIF($4::text, '')), ''), manual_note)
             WHERE id = $1
             RETURNING *;
             """,
@@ -1739,22 +1853,18 @@ async def export_timesheets_csv(
     request: Request,
     from_date: date | None = None,
     to_date: date | None = None,
+    department: str | None = None,
+    search: str | None = None,
     _: str = Depends(require_admin),
 ):
-    pool: asyncpg.Pool = request.app.state.db_pool
-    today = datetime.now(VN_TZ).date()
-    f_date = from_date or today
+    rows = await list_timesheets(request, from_date=from_date, to_date=to_date, department=department)
+    if search and search.strip():
+        q = search.strip().lower()
+        rows = [r for r in rows if q in " ".join(str(r[k] or "") for k in
+                ("full_name", "employee_code", "department", "shift_name")).lower()]
+    rows.sort(key=lambda r: (r["work_date"], r["employee_code"]))
+    f_date = from_date or datetime.now(VN_TZ).date()
     t_date = to_date or f_date
-    async with pool.acquire() as conn:
-        rows = await conn.fetch(
-            """
-            SELECT * FROM v_daily_timesheets
-            WHERE work_date BETWEEN $1 AND $2
-            ORDER BY work_date ASC, employee_code ASC;
-            """,
-            f_date,
-            t_date,
-        )
 
     buf = io.StringIO()
     writer = csv.writer(buf)
@@ -1791,7 +1901,7 @@ async def export_timesheets_csv(
                 r["early_leave_minutes"],
                 r["overtime_minutes"],
                 r["work_minutes"],
-                r["status"],
+                DAY_LABELS.get(r["display_status"], r["status"]) + (" (tạm tính)" if r["provisional"] else ""),
                 "Có" if r["has_manual_entry"] else "Không",
             ]
         )
@@ -1807,11 +1917,18 @@ async def export_timesheets_csv(
 # ---------------------------------------------------------------------------
 # 6. Violations & Ma trận Duyệt 6 loại (Tab 4)
 # ---------------------------------------------------------------------------
+@router.get("/violations/count-open")
+async def count_open(request: Request, _: str = Depends(require_admin)):
+    return await request.app.state.db_pool.fetchval("SELECT COUNT(*) FROM violations WHERE status='OPEN'")
+
+
 @router.get("/violations")
 async def list_violations(
     request: Request,
     status_filter: str | None = Query(default=None, alias="status"),
     type_filter: str | None = Query(default=None, alias="type"),
+    offset: int = Query(0, ge=0),
+    limit: int = Query(500, ge=1, le=500),
     _: str = Depends(require_admin),
 ):
     pool: asyncpg.Pool = request.app.state.db_pool
@@ -1836,10 +1953,10 @@ async def list_violations(
             LEFT JOIN devices d ON d.id = v.device_id
             LEFT JOIN attendance_logs al ON al.id = v.attendance_log_id
             WHERE {' AND '.join(conds)}
-            ORDER BY v.created_at DESC
-            LIMIT 500;
+            ORDER BY v.created_at DESC, v.id DESC
+            LIMIT ${len(vals)+1} OFFSET ${len(vals)+2};
             """,
-            *vals,
+            *vals, limit, offset,
         )
     return [_serialize_row(dict(r), storage) for r in rows]
 

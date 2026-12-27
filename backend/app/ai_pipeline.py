@@ -202,6 +202,8 @@ class _FaceTrack:
     bbox: tuple[int, int, int, int]
     state: str = "WAIT_FRONTAL"
     missed_frames: int = 0
+    retry_at: float | None = None
+    outcome: str | None = None
     frontal_buffer: list[_FrontalSample] = field(default_factory=list)
     challenge_queue: list[str] = field(default_factory=list)
     completed_challenges: list[str] = field(default_factory=list)
@@ -248,6 +250,7 @@ class AttendancePipeline:
         self._next_track_id = 1
         self._tracks_by_device: dict[str, dict[int, _FaceTrack]] = {}
         self._last_unknown_alert_ts: dict[str, float] = {}
+        self._last_timeout_alert_ts: dict[str, float] = {}
 
     def reset_device(self, device_id: str) -> None:
         """Xóa toàn bộ track đang theo dõi của 1 camera (gọi khi đổi chế độ)."""
@@ -288,6 +291,7 @@ class AttendancePipeline:
             "track_id": track.track_id,
             "bbox": track.bbox,
             "state": track.state,
+            "outcome": track.outcome,
             "arrow_dir": track.arrow_dir,
             "instruction": track.instruction,
             "current_challenge": track.current_challenge,
@@ -374,7 +378,9 @@ class AttendancePipeline:
             track.employee_id = None
             track.employee_name = None
             track.match_score = score if match is not None else None
-            track.instruction = "Không nhận diện được"
+            track.instruction = "Chưa nhận ra khuôn mặt. Vui lòng thử lại"
+            track.outcome = "UNKNOWN_FACE"
+            track.retry_at = now_ts + 3.0
             track.arrow_dir = "STRAIGHT"
             violations.append(
                 {
@@ -500,7 +506,7 @@ class AttendancePipeline:
                     }
                 )
 
-        return {"boxes": boxes, "recognitions": [], "violations": []}
+        return {"boxes": boxes, "recognitions": [], "violations": [], "face_count": len(raw_faces)}
 
     def process_frame(
         self,
@@ -537,6 +543,11 @@ class AttendancePipeline:
         tracks = self._tracks_by_device.setdefault(device_id, {})
         raw_faces = self.detector.detect(frame_bgr)
         valid_bboxes = self._filter_faces(raw_faces, min_face_px)
+
+        # Do not keep a failed challenge or an unknown identity on screen forever.
+        for tid, track in list(tracks.items()):
+            if track.retry_at is not None and ts >= track.retry_at:
+                del tracks[tid]
 
         # 1. Ghép detection với track đang tồn tại theo IoU giảm dần
         pairs: list[tuple[float, int, int]] = []
@@ -664,14 +675,17 @@ class AttendancePipeline:
                         if best is not None
                         else _crop_face_clean(frame_bgr, tr.bbox)
                     )
+                    send_alert = (tg_cfg.get("enabled", True) and tg_cfg.get("liveness_fail", True)
+                                  and ts - self._last_timeout_alert_ts.get(device_id, -math.inf)
+                                  >= float(tg_cfg.get("unknown_alert_cooldown_sec", 30)))
+                    if send_alert:
+                        self._last_timeout_alert_ts[device_id] = ts
                     violations.append(
                         {
                             "type": "ACTIVE_LIVENESS_FAILED",
                             "device_id": device_id,
                             "crop_27x_bgr": crop_27x,
-                            "should_notify_telegram": bool(
-                                tg_cfg.get("enabled", True) and tg_cfg.get("liveness_fail", True)
-                            ),
+                            "should_notify_telegram": bool(send_alert),
                             "details": {
                                 "failed_challenge": ch,
                                 "completed_challenges": list(tr.completed_challenges),
@@ -685,7 +699,9 @@ class AttendancePipeline:
                     tr.timeout_sec = None
                     tr.kps5 = None
                     tr.landmarks = None
-                    tr.instruction = "Hết thời gian thử thách"
+                    tr.instruction = "Hết thời gian. Vui lòng thử lại"
+                    tr.outcome = "ACTIVE_LIVENESS_FAILED"
+                    tr.retry_at = ts + 3.0
                     tr.arrow_dir = "STRAIGHT"
                     tr.frontal_buffer.clear()
                 else:
@@ -699,6 +715,7 @@ class AttendancePipeline:
 
         return {
             "boxes": boxes,
+            "face_count": len(raw_faces),
             "recognitions": recognitions,
             "violations": violations,
         }

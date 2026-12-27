@@ -104,6 +104,9 @@ export interface Device {
 }
 
 export interface AttendanceLog {
+  day_role?: "CHECK_IN" | "CHECK_OUT" | "INTERMEDIATE" | null;
+  has_checkout?: boolean;
+  review_status?: ViolationStatus | null;
   id: string;
   employee_id: string;
   employee_code?: string;
@@ -130,6 +133,8 @@ export interface AttendanceLog {
 }
 
 export interface DailyTimesheet {
+  display_status?: string;
+  provisional?: boolean;
   employee_id: string;
   employee_code: string;
   full_name: string;
@@ -267,6 +272,7 @@ export interface SystemSettings {
 }
 
 export interface KioskBox {
+  employee_id?: string | null;
   track_id?: number;
   bbox: [number, number, number, number];
   state?: string;
@@ -304,6 +310,8 @@ export interface EnrollGuideOverlay {
 }
 
 export interface KioskOverlay {
+  face_count?: number;
+  preparing?: boolean;
   frame_seq: number;
   mode: DeviceMode;
   preview_submode?: PreviewSubMode;
@@ -560,20 +568,26 @@ export const api = {
     }),
   listEmbeddings: (employeeId: string) =>
     request<Embedding[]>(`/api/v1/employees/${employeeId}/embeddings`),
-  enrollStart: (employeeId: string, body: { device_id: string; free_mode: boolean; force?: boolean }) =>
+  enrollPreview: (employeeId: string, device_id: string, force: boolean, preview_token?: string) =>
+    request<{preview_token: string; previous: DeviceMode}>(`/api/v1/employees/${employeeId}/enroll/preview`,
+      {method: "POST", body: JSON.stringify({device_id, force, preview_token})}),
+  enrollSamples: (employeeId: string, device_id: string, preview_token: string) =>
+    request<string[]>(`/api/v1/employees/${employeeId}/enroll/samples`,
+      {method: "POST", body: JSON.stringify({device_id, preview_token})}),
+  enrollStart: (employeeId: string, body: { device_id: string; free_mode: boolean; force?: boolean; preview_token?: string }) =>
     request<{ status: string; device_id: string; employee_id: string; free_mode: boolean; timeout_sec: number }>(
       `/api/v1/employees/${employeeId}/enroll/start`,
       { method: "POST", body: JSON.stringify(body) }
     ),
-  enrollConfirm: (employeeId: string, deviceId: string) =>
+  enrollConfirm: (employeeId: string, deviceId: string, preview_token?: string) =>
     request<{ status: string; employee_id: string; enrolled_count: number; avatar_url: string | null }>(
       `/api/v1/employees/${employeeId}/enroll/confirm`,
-      { method: "POST", body: JSON.stringify({ device_id: deviceId }) }
+      { method: "POST", body: JSON.stringify({ device_id: deviceId, preview_token }) }
     ),
-  enrollCancel: (employeeId: string, deviceId: string) =>
+  enrollCancel: (employeeId: string, deviceId: string, preview_token?: string) =>
     request<{ status: string; device_id: string }>(
       `/api/v1/employees/${employeeId}/enroll/cancel`,
-      { method: "POST", body: JSON.stringify({ device_id: deviceId }) }
+      { method: "POST", body: JSON.stringify({ device_id: deviceId, preview_token }) }
     ),
   enrollUpload: (employeeId: string, files: File[]) => {
     const fd = new FormData();
@@ -618,7 +632,7 @@ export const api = {
     request<Violation[]>(`/api/v1/devices/${encodeURIComponent(deviceRef)}/history-offline`),
 
   // Tab 3: Attendance & Timesheets
-  listAttendanceLogs: (params?: { from_date?: string; to_date?: string; employee_id?: string }) =>
+  listAttendanceLogs: (params?: { from_date?: string; to_date?: string; employee_id?: string; offset?: number; limit?: number; search?: string; camera?: string }) =>
     request<AttendanceLog[]>(`/api/v1/attendance/logs${toQuery(params || {})}`),
   listTimesheets: (params?: {
     work_date?: string;
@@ -644,11 +658,12 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify(body),
     }),
-  exportTimesheetsCsvBlob: (fromDate: string, toDate: string) =>
-    requestBlob(`/api/v1/attendance/export.csv${toQuery({ from_date: fromDate, to_date: toDate })}`),
+  exportTimesheetsCsvBlob: (fromDate: string, toDate: string, department?: string, search?: string) =>
+    requestBlob(`/api/v1/attendance/export.csv${toQuery({ from_date: fromDate, to_date: toDate, department, search })}`),
 
   // Tab 4: Violations
-  listViolations: (params?: { status?: ViolationStatus | ""; type?: ViolationType | "" }) =>
+  countOpen: () => request<number>("/api/v1/violations/count-open"),
+  listViolations: (params?: { offset?: number; limit?: number; status?: ViolationStatus | ""; type?: ViolationType | "" }) =>
     request<Violation[]>(`/api/v1/violations${toQuery(params || {})}`),
   reviewViolation: (
     violationId: string,
