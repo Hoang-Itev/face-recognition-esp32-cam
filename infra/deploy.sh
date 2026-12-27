@@ -42,78 +42,12 @@ if [[ -n "$previous" ]] && ! git diff --quiet "$previous" HEAD -- db infra/Caddy
   echo 'Có thay đổi DB hoặc Caddyfile. Kiểm tra riêng, script không chạy SQL hay nạp lại Caddy.' >&2
 fi
 
-source infra/deploy-frontend.sh
-dc=(sudo docker compose -f docker-compose.prod.yml)
-services=(api worker_spoof worker_scheduler)
-workers=(worker_spoof worker_scheduler)
-declare -A old_image image_tag
-check_api() {
-  sudo docker exec attendance_api python -c '
-import json, urllib.request
-with urllib.request.urlopen("http://127.0.0.1:8000/api/v1/health", timeout=5) as r:
-    h = json.load(r)
-    if h.get("status") != "ok" or not h.get("db_ok"):
-        raise SystemExit("API hoặc cơ sở dữ liệu chưa sẵn sàng")
-    print("API OK | DB OK")'
-}
-check_workers() {
-  local name status
-  for name in "${workers[@]}"; do
-    status=$(sudo docker inspect -f '{{.State.Status}}' "attendance_$name") || return 1
-    [[ $status == running ]] || { echo "$name đang ở trạng thái $status" >&2; return 1; }
-  done
-}
-start_services() {
-  local args=(up -d --no-deps --no-build --wait --wait-timeout 120 "$@")
-  "${dc[@]}" "${args[@]}" api || return 1
-  check_api || return 1
-  "${dc[@]}" "${args[@]}" "${workers[@]}" || return 1
-  sleep 3
-  check_workers
-}
-
-stage=$(mktemp -d)
-retag=0
-switched=0
-cleanup() {
-  local rc=$? name failed=0 tag_failed=0
-  trap - EXIT INT TERM HUP
-  set +e
-  if (( rc != 0 )); then
-    echo "Triển khai $revision chưa thành công." >&2
-    if (( web_changed )); then restore_web || failed=1; fi
-    if (( retag )); then
-      for name in "${services[@]}"; do
-        sudo docker image tag "${old_image[$name]}" "${image_tag[$name]}" || tag_failed=1
-      done
-      if (( tag_failed )); then failed=1; fi
-      if (( switched && !tag_failed )); then
-        echo 'Đang khởi động lại API và worker bằng các image cũ.'
-        start_services --force-recreate || failed=1
-      fi
-    fi
-    if (( failed )); then
-      echo 'CẢNH BÁO • Khôi phục chưa hoàn tất. Kiểm tra sudo docker ps -a và chạy lại với --full.' >&2
-    elif (( switched || web_changed )); then
-      echo 'Đã khôi phục bản ứng dụng trước. Git vẫn ở bản mới để có thể thử lại.'
-    fi
-  fi
-  rm -rf -- "$stage"
-  exit "$rc"
-}
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-trap 'exit 129' HUP
-"${dc[@]}" config --quiet
+action='Triển khai'
+source infra/release-lib.sh
 # Finish both builds before changing the running services.
 if (( fe )); then build_web "$stage"; fi
 if (( be )); then
-  for name in "${services[@]}"; do
-    old_image[$name]=$(sudo docker inspect -f '{{.Image}}' "attendance_$name")
-    image_tag[$name]=$(sudo docker inspect -f '{{.Config.Image}}' "attendance_$name")
-    [[ -n ${old_image[$name]} && -n ${image_tag[$name]} ]] || die "Thiếu image $name"
-  done
+  read_images
   retag=1
   "${dc[@]}" build "${services[@]}"
   switched=1
@@ -122,12 +56,60 @@ else
   check_api
   check_workers
 fi
+# Prepare a snapshot outside the active slot. A failed deploy must never
+# discard the last usable rollback, including after a manual git pull.
+slot=a
+if [[ $(readlink "$state" || true) == "$state.a/current" ]]; then slot=b; fi
+snapshot="$state.$slot"
+changed=0
+if (( be )); then
+  for name in "${services[@]}"; do
+    current=$(sudo docker inspect -f '{{.Image}}' "attendance_$name")
+    if [[ $current != "${old_image[$name]}" ]]; then changed=1; fi
+  done
+fi
+web_diff=0
+if (( fe )); then
+  while IFS= read -r -d '' file; do
+    if ! cmp -s "$file" "frontend/dist/${file#"$stage/"}"; then web_diff=1; break; fi
+  done < <(find "$stage" -type f -print0)
+fi
+if (( web_diff || changed )); then
+  rm -rf -- "$snapshot"
+  mkdir -m 700 "$snapshot"
+  printf '%s %s\n' "$web_diff" "$changed" > "$snapshot/parts"
+  printf '%s\n' "$previous" > "$snapshot/previous"
+  printf '%s\n' "$target" > "$snapshot/current"
+  if (( changed )); then
+    sha256sum docker-compose.prod.yml > "$snapshot/compose.sha256"
+    for name in "${services[@]}"; do
+      # Keep the original images tagged even after Compose replaces :latest.
+      sudo docker image tag "${old_image[$name]}" "attendance-rollback-$name:$slot"
+      printf '%s\n' "${old_image[$name]}" > "$snapshot/$name.image"
+      sudo docker inspect -f '{{.Image}}' "attendance_$name" > "$snapshot/$name.active"
+    done
+  fi
+  if (( web_diff )); then
+    mkdir "$snapshot/web"
+    cp -R frontend/dist/. "$snapshot/web/"
+    (cd "$snapshot/web" && find . -type f -print0 | sort -z | xargs -0 sha256sum) > "$snapshot/web.sha256"
+    sha256sum "$stage/index.html" | cut -d ' ' -f1 > "$snapshot/active-index"
+  fi
+fi
 if (( fe )); then publish_web "$stage"; fi
 check_api
 check_workers
 [[ $(git rev-parse HEAD) == "$target" ]] || die 'HEAD đã đổi trong lúc triển khai.'
-printf '%s\n' "$target" > "$state.tmp"
-mv -f "$state.tmp" "$state"
+# Keep the legacy single-SHA interface. One atomic rename selects both
+# the successful commit and its rollback slot. No-op runs preserve the slot.
+if (( web_diff || changed )); then
+  ln -s "$snapshot/current" "$state.next.$$"
+  mv -Tf "$state.next.$$" "$state"
+else
+  printf '%s\n' "$target" > "$state.next.$$"
+  mv -Tf "$state.next.$$" "$(readlink -f "$state")"
+fi
 trap - EXIT INT TERM HUP
 rm -rf -- "$stage"
+if [[ -L "$state" ]]; then echo 'Đã có bản dự phòng cho rollback.sh'; fi
 echo "DEPLOY OK $revision"
