@@ -126,6 +126,7 @@ while IFS= read -r -d '' file; do
   if ! cmp -s "$file" "frontend/dist/${file#"$bundle/web/"}"; then web=1; break; fi
 done < <(find "$bundle/web" -type f -print0)
 if (( backend )); then
+  pin_current_images "attendance-recovery" "latest"
   retag=1
   for name in "${services[@]}"; do
     sudo docker image tag "${wanted[$name]}" "${image_tag[$name]}"

@@ -3,7 +3,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/deploy-frontend.sh"
 dc=(sudo docker compose -f docker-compose.prod.yml)
 services=(api worker_spoof worker_scheduler)
 workers=(worker_spoof worker_scheduler)
-declare -A old_image image_tag
+declare -A old_image image_tag pin_tag
 check_api() {
   sudo docker exec attendance_api python -c '
 import json, urllib.request
@@ -38,6 +38,31 @@ read_images() {
   done
 }
 
+verify_pin() {
+  local name=$1 saved
+  saved=$(sudo docker image inspect -f '{{.Id}}' "${pin_tag[$name]}") || return 1
+  [[ $saved == "${old_image[$name]}" ]] || {
+    echo "Sai image dự phòng của $name." >&2
+    return 1
+  }
+}
+
+pin_current_images() {
+  local prefix=$1 slot=$2 name source id
+  for name in "${services[@]}"; do
+    pin_tag[$name]="$prefix-$name:$slot"
+    # A manually built :latest may differ from the running container.
+    source=${image_tag[$name]}
+    if ! id=$(sudo docker image inspect -f '{{.Id}}' "$source" 2>/dev/null) ||
+       [[ $id != "${old_image[$name]}" ]]; then
+      source=${old_image[$name]}
+    fi
+    sudo docker image tag "$source" "${pin_tag[$name]}" ||
+      die "Không giữ được image $name. Dừng trước khi thay đổi dịch vụ."
+    verify_pin "$name" || die "Không xác minh được bản dự phòng $name."
+  done
+}
+
 stage=$(mktemp -d)
 retag=0
 switched=0
@@ -50,8 +75,13 @@ cleanup() {
     if (( web_changed )); then restore_web || failed=1; fi
     if (( retag )); then
       for name in "${services[@]}"; do
-        sudo docker image tag "${old_image[$name]}" "${image_tag[$name]}" || tag_failed=1
+        verify_pin "$name" || tag_failed=1
       done
+      if (( !tag_failed )); then
+        for name in "${services[@]}"; do
+          sudo docker image tag "${pin_tag[$name]}" "${image_tag[$name]}" || tag_failed=1
+        done
+      fi
       if (( tag_failed )); then failed=1; fi
       if (( switched && !tag_failed )); then
         echo 'Đang khởi động lại API và worker bằng các image cũ.'
@@ -59,7 +89,7 @@ cleanup() {
       fi
     fi
     if (( failed )); then
-      echo 'CẢNH BÁO • Khôi phục chưa hoàn tất. Kiểm tra sudo docker ps -a và chạy lại với --full.' >&2
+      echo 'CẢNH BÁO • Khôi phục chưa hoàn tất. Kiểm tra sudo docker ps -a và các image dự phòng trước khi triển khai lại.' >&2
     elif (( switched || web_changed )); then
       echo 'Đã khôi phục bản ứng dụng chạy trước thao tác này.'
     fi

@@ -48,9 +48,10 @@ if [[ ${1:-} == --check ]]; then
   exit 0
 fi
 if (( backend )); then
+  pin_current_images "attendance-recovery" "latest"
   retag=1
   for name in "${services[@]}"; do
-    sudo docker image tag "$(cat "$snapshot/$name.image")" "${image_tag[$name]}"
+    sudo docker image tag "attendance-rollback-$name:$slot" "${image_tag[$name]}"
   done
   switched=1
   start_services --force-recreate
