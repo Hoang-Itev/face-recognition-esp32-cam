@@ -46,8 +46,13 @@ action='Triển khai'
 source infra/release-lib.sh
 # Finish both builds before changing the running services.
 if (( fe )); then build_web "$stage"; fi
+slot=a
+if [[ $(readlink "$state" || true) == "$state.a/current" ]]; then slot=b; fi
+snapshot="$state.$slot"
 if (( be )); then
   read_images
+  # Pin the running images in the inactive slot before Compose replaces their tags.
+  pin_current_images "attendance-rollback" "$slot"
   retag=1
   "${dc[@]}" build "${services[@]}"
   switched=1
@@ -58,9 +63,6 @@ else
 fi
 # Prepare a snapshot outside the active slot. A failed deploy must never
 # discard the last usable rollback, including after a manual git pull.
-slot=a
-if [[ $(readlink "$state" || true) == "$state.a/current" ]]; then slot=b; fi
-snapshot="$state.$slot"
 changed=0
 if (( be )); then
   for name in "${services[@]}"; do
@@ -83,8 +85,7 @@ if (( web_diff || changed )); then
   if (( changed )); then
     sha256sum docker-compose.prod.yml > "$snapshot/compose.sha256"
     for name in "${services[@]}"; do
-      # Keep the original images tagged even after Compose replaces :latest.
-      sudo docker image tag "${old_image[$name]}" "attendance-rollback-$name:$slot"
+      verify_pin "$name"
       printf '%s\n' "${old_image[$name]}" > "$snapshot/$name.image"
       sudo docker inspect -f '{{.Image}}' "attendance_$name" > "$snapshot/$name.active"
     done
