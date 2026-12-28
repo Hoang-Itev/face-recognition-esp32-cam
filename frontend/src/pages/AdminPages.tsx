@@ -30,6 +30,7 @@ import {
   HealthResponse,
   Shift,
   SystemSettings,
+  SpoofModel,
   Violation,
   api,
   formatVnDateTime,
@@ -990,6 +991,11 @@ export function DevicesPage({
 // ===========================================================================
 // TAB 8: CÀI ĐẶT HỆ THỐNG (SettingsPage)
 // ===========================================================================
+const modelLabels: Record<SpoofModel, string> = {
+  minifasnetv2: "MiniFASNetV2",
+  mobilenetv3_cdc: "MobileNetV3 + CDC",
+};
+
 export function SettingsPage(_props: PageSharedProps) {
   const toast = useToast();
   const [settings, setSettings] = useState<SystemSettings | null>(null);
@@ -1023,21 +1029,37 @@ export function SettingsPage(_props: PageSharedProps) {
   const handleSave = useCallback(async () => {
     if (!settings) return;
     if (settings.spoof_fake_threshold >= settings.spoof_real_threshold) {
-      toast.push("error", "Ngưỡng Fake phải nhỏ hơn ngưỡng Real của Anti-Spoof");
+      toast.push("error", "Ngưỡng giả mạo phải nhỏ hơn ngưỡng người thật");
       return;
     }
     setSaving(true);
     try {
-      const updated = await api.putSettings(settings);
+      const initial: SystemSettings = JSON.parse(initialJson);
+      const changes = Object.fromEntries(
+        Object.entries(settings).filter(([key, value]) =>
+          key !== "spoof_profiles" && JSON.stringify(value) !== JSON.stringify(initial[key as keyof SystemSettings])
+        )
+      );
+      if (settings.spoof_model && ("spoof_model" in changes ||
+          "spoof_fake_threshold" in changes || "spoof_real_threshold" in changes)) {
+        changes.expected_spoof_model = initial.spoof_model;
+        changes.spoof_model = settings.spoof_model;
+        changes.spoof_fake_threshold = settings.spoof_fake_threshold;
+        changes.spoof_real_threshold = settings.spoof_real_threshold;
+      }
+      const updated = await api.putSettings(changes);
       setSettings(updated);
       setInitialJson(JSON.stringify(updated));
-      toast.push("success", "Đã lưu cấu hình hệ thống", "Các tham số AI có hiệu lực ngay lập tức.");
+      toast.push("success", "Đã lưu cấu hình hệ thống",
+        updated.spoof_model && updated.spoof_model !== initial.spoof_model
+          ? `${modelLabels[updated.spoof_model]} sẽ áp dụng từ khung hình và lô hậu kiểm tiếp theo.`
+          : undefined);
     } catch (err) {
       toast.push("error", "Lưu cài đặt thất bại", err instanceof ApiError ? err.message : undefined);
     } finally {
       setSaving(false);
     }
-  }, [settings, toast]);
+  }, [settings, initialJson, toast]);
 
   // Ctrl+S lưu nhanh
   useEffect(() => {
@@ -1070,6 +1092,18 @@ export function SettingsPage(_props: PageSharedProps) {
 
   const updateTop = <K extends keyof SystemSettings>(k: K, v: SystemSettings[K]) => {
     setSettings((prev) => (prev ? { ...prev, [k]: v } : prev));
+  };
+
+  const activeModel = (JSON.parse(initialJson) as SystemSettings).spoof_model;
+  const selectModel = (model: SpoofModel) => {
+    const profile = settings.spoof_profiles?.[model];
+    if (!profile) return;
+    setSettings({
+      ...settings,
+      spoof_model: model,
+      spoof_fake_threshold: profile.fake,
+      spoof_real_threshold: profile.real,
+    });
   };
 
   const addRecipient = () => {
@@ -1307,10 +1341,32 @@ export function SettingsPage(_props: PageSharedProps) {
         <section className="optical-card col-span-6 p-5">
           <div className="mb-4 flex items-center gap-2 border-b border-paper-400 pb-3">
             <ShieldCheck className="h-4 w-4 text-success" />
-            <h2 className="type-h2 text-graphite">3. Passive Anti-Spoof (MiniFASNetV2)</h2>
+            <h2 className="type-h2 text-graphite">3. Chống giả mạo</h2>
           </div>
 
           <div className="space-y-4">
+            {activeModel && settings.spoof_profiles && (
+              <div>
+                <label htmlFor="spoof-model" className="type-caption mb-1 block text-graphite-3">
+                  Mô hình hậu kiểm
+                </label>
+                <select
+                  id="spoof-model"
+                  className="optical-input w-full py-2"
+                  value={settings.spoof_model}
+                  disabled={saving}
+                  onChange={(e) => selectModel(e.target.value as SpoofModel)}
+                >
+                  <option value="minifasnetv2">{modelLabels.minifasnetv2}</option>
+                  <option value="mobilenetv3_cdc">{modelLabels.mobilenetv3_cdc}</option>
+                </select>
+                <p className="mt-1.5 text-xs text-graphite-3" aria-live="polite">
+                  {activeModel !== settings.spoof_model
+                    ? `Đang dùng ${modelLabels[activeModel]}. Bấm “Lưu thay đổi” để chuyển.`
+                    : "Kiosk và hậu kiểm dùng chung mô hình. Mỗi mô hình lưu ngưỡng riêng."}
+                </p>
+              </div>
+            )}
             <div className="flex justify-center rounded-md border border-paper-400 bg-paper-100 py-3">
               <SpectrometerBar
                 score={(settings.spoof_fake_threshold + settings.spoof_real_threshold) / 2}
@@ -1322,7 +1378,7 @@ export function SettingsPage(_props: PageSharedProps) {
             <div className="grid grid-cols-2 gap-4">
               <div>
                 <label className="type-caption mb-1 block text-danger">
-                  Ngưỡng Giả mạo (&lt; Fake: {settings.spoof_fake_threshold.toFixed(2)})
+                  Giả mạo &lt; {settings.spoof_fake_threshold.toFixed(2)}
                 </label>
                 <input
                   type="range"
@@ -1336,7 +1392,7 @@ export function SettingsPage(_props: PageSharedProps) {
               </div>
               <div>
                 <label className="type-caption mb-1 block text-success">
-                  Ngưỡng Thật (≥ Real: {settings.spoof_real_threshold.toFixed(2)})
+                  Người thật ≥ {settings.spoof_real_threshold.toFixed(2)}
                 </label>
                 <input
                   type="range"

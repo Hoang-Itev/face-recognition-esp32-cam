@@ -45,7 +45,7 @@ from pydantic import BaseModel
 
 from app.ai_models import crop_face_with_scale
 from app.ai_pipeline import compute_arrow_direction
-from app.config import VN_TZ, get_config, get_default_settings
+from app.config import SPOOF_MODELS, VN_TZ, get_config, get_default_settings
 from app.db import (
     create_attendance_log,
     create_violation,
@@ -55,7 +55,7 @@ from app.db import (
     get_device_by_code,
     is_debounced,
     search_duplicate_embedding,
-    upsert_setting,
+    save_settings,
 )
 from app.schemas import (
     AttendanceValidityUpdate,
@@ -762,6 +762,7 @@ async def health_check(request: Request):
         
         "status": "ok" if db_ok else "degraded",
         "db_ok": db_ok,
+        "spoof_model": request.app.state.settings_cache["spoof_model"],
         "storage_backend": cfg.storage_backend,
         "queue_backend": cfg.queue_backend,
         "mqtt_backend": cfg.mqtt_backend,
@@ -1296,7 +1297,8 @@ async def enroll_start(
             },
         )
 
-    request.app.state.settings_cache = await get_all_settings(pool)
+    async with request.app.state.settings_lock:
+        request.app.state.settings_cache = await get_all_settings(pool)
     enroll_mgr.verify_preview(body.device_id, employee_id, body.preview_token)
     if enroll_mgr.get_session(body.device_id):
         raise HTTPException(409, "Camera đang được dùng để đăng ký")
@@ -2194,9 +2196,10 @@ async def delete_shift(shift_id: int, request: Request, _: str = Depends(require
 # ---------------------------------------------------------------------------
 @router.get("/settings")
 async def get_settings(request: Request, _: str = Depends(require_admin)):
-    settings = await get_all_settings(request.app.state.db_pool)
-    request.app.state.settings_cache = settings
-    return settings
+    state = request.app.state
+    async with state.settings_lock:
+        state.settings_cache = await get_all_settings(state.db_pool)
+        return state.settings_cache
 
 
 @router.put("/settings")
@@ -2220,13 +2223,44 @@ async def put_settings(
     if "debounce_scope" in updates and updates["debounce_scope"] not in ("GLOBAL", "PER_CAMERA"):
         raise HTTPException(status_code=400, detail="debounce_scope chỉ nhận GLOBAL hoặc PER_CAMERA")
 
-    pool: asyncpg.Pool = request.app.state.db_pool
-    for key, val in updates.items():
-        await upsert_setting(pool, str(key), val)
+    # Server tự ghép các ngưỡng theo model, kể cả khi client gửi lại toàn bộ cấu hình.
+    updates = dict(updates)
+    updates.pop("spoof_profiles", None)
+    expected = updates.pop("expected_spoof_model", None)
+    if not updates:
+        raise HTTPException(400, "Không có cấu hình nào để cập nhật")
 
-    merged = await get_all_settings(pool)
-    request.app.state.settings_cache = merged
-    return merged
+    state = request.app.state
+    async with state.settings_lock:
+        current = await get_all_settings(state.db_pool)
+        previous = current["spoof_model"]
+        if expected is not None and expected != previous:
+            raise HTTPException(409, "Mô hình đã được đổi ở phiên khác. Tải lại trang để tiếp tục.")
+        if {"spoof_model", "spoof_fake_threshold", "spoof_real_threshold"} & updates.keys():
+            name = updates.get("spoof_model", previous)
+            if name not in SPOOF_MODELS:
+                raise HTTPException(400, "Mô hình chống giả mạo không hợp lệ.")
+            profiles = current["spoof_profiles"]
+            fake = updates.get("spoof_fake_threshold", profiles[name]["fake"])
+            real = updates.get("spoof_real_threshold", profiles[name]["real"])
+            if (type(fake) not in (int, float) or type(real) not in (int, float)
+                    or not 0 <= fake < real <= 1):
+                raise HTTPException(400, "Hai ngưỡng phải từ 0 đến 1 và ngưỡng giả phải nhỏ hơn ngưỡng thật.")
+            if name != previous:
+                try:
+                    await asyncio.to_thread(state.spoof_models.get, name)
+                except Exception as exc:
+                    logger.warning("Không thể kích hoạt %s: %s", name, exc)
+                    filename = state.spoof_models.path(name).name
+                    raise HTTPException(422, f"Không chạy được {filename}. Kiểm tra file trong backend/weights. "
+                                             "Cấu hình cũ vẫn được giữ.") from exc
+            profiles[name] = {"fake": fake, "real": real}
+            updates.update(spoof_model=name, spoof_fake_threshold=fake,
+                           spoof_real_threshold=real, spoof_profiles=profiles)
+
+        await save_settings(state.db_pool, updates)
+        state.settings_cache = {**current, **updates}
+        return state.settings_cache
 
 
 # ---------------------------------------------------------------------------
