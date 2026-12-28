@@ -15,7 +15,7 @@ import asyncpg
 import numpy as np
 from pgvector.asyncpg import register_vector
 
-from app.config import VN_TZ, get_config, get_default_settings
+from app.config import DEFAULT_SETTINGS, SPOOF_MODELS, VN_TZ, get_config, get_default_settings
 from app.polyprotect import decrypt_int_list, match_1_to_n
 
 
@@ -308,11 +308,30 @@ async def get_absent_employees(pool: asyncpg.Pool, work_date: date) -> list[dict
 # ---------------------------------------------------------------------------
 async def get_all_settings(pool: asyncpg.Pool) -> dict[str, Any]:
     merged = get_default_settings()
-    async with pool.acquire() as conn:
-        rows = await conn.fetch("SELECT key, value FROM system_settings;")
+    rows = await pool.fetch("SELECT key, value FROM system_settings;")
     for row in rows:
         merged[row["key"]] = _parse_jsonb(row["value"])
+
+    # DB cũ chỉ có hai ngưỡng chung. Giữ nguyên chúng cho model đang dùng.
+    profiles = merged.setdefault("spoof_profiles", {})
+    for name in SPOOF_MODELS:
+        if name == merged["spoof_model"] or name not in profiles:
+            source = merged if name == merged["spoof_model"] else DEFAULT_SETTINGS
+            profiles[name] = {"fake": source["spoof_fake_threshold"],
+                              "real": source["spoof_real_threshold"]}
     return merged
+
+
+async def save_settings(pool: asyncpg.Pool, updates: dict[str, Any]) -> None:
+    # Một giao dịch cho cả model và ngưỡng. Worker chỉ đọc được trọn bộ cũ hoặc mới.
+    async with pool.acquire() as conn, conn.transaction():
+        await conn.executemany(
+            """
+            INSERT INTO system_settings (key, value) VALUES ($1, $2::jsonb)
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+            """,
+            [(key, json.dumps(value, allow_nan=False)) for key, value in updates.items()],
+        )
 
 
 async def get_setting(pool: asyncpg.Pool, key: str, default: Any = None) -> Any:

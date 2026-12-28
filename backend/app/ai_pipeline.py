@@ -18,7 +18,7 @@ from typing import Any, Callable
 
 import numpy as np
 
-from app.ai_models import BaseFaceDetector, crop_face_with_scale
+from app.ai_models import BaseFaceDetector, SpoofModels, crop_face_with_scale
 from app.config import get_default_settings
 
 ALL_CHALLENGES: tuple[str, ...] = ("TURN_LEFT", "TURN_RIGHT", "LOOK_UP", "LOOK_DOWN")
@@ -447,10 +447,14 @@ class AttendancePipeline:
 
         boxes: list[dict[str, Any]] = []
         if preview_submode == "SPOOF_TEST":
+            # Model và hai ngưỡng cùng thuộc một ảnh chụp cấu hình cho toàn bộ frame.
+            model = self.spoof_model
+            if selected and isinstance(model, SpoofModels):
+                model = model.get(settings["spoof_model"])
             # Mặc định cô lập tuyệt đối (pytest); chỉ chạy thêm landmark khi Kiosk WS bật
             for idx, bbox in zip(ids, selected):
                 crop_27x = crop_face_with_scale(frame_bgr, bbox, scale=2.7)
-                score = float(self.spoof_model.infer(crop_27x)) if self.spoof_model is not None else 0.0
+                score = float(model.infer(crop_27x)) if model is not None else 0.0
                 if score >= spoof_real_th:
                     label = "REAL"
                 elif score < spoof_fake_th:

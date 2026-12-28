@@ -6,7 +6,10 @@ import numpy as np
 import pytest
 
 from app import ai_models as ai, routes_api, workers
-from app.config import get_config
+from app.config import get_default_settings
+from app.db import get_all_settings
+from app.main import create_app
+from httpx import AsyncClient, ASGITransport
 
 
 class Session:
@@ -44,9 +47,9 @@ def paths(monkeypatch):
     return calls
 
 
-def test_default_minifas_lazy(monkeypatch, tmp_path, paths):
-    monkeypatch.delenv("SPOOF_MODEL", raising=False)
-    assert get_config().spoof_model == "minifasnetv2"
+def test_default_minifas_lazy(tmp_path, paths):
+    assert get_default_settings()["spoof_model"] == "minifasnetv2"
+    (tmp_path / ai.DEFAULT_MINIFASNET_FILE).touch()
     bundle = ai.AIModelBundle(tmp_path)
     assert not paths
     assert bundle.infer_spoof(np.zeros((90, 70, 3), np.uint8)) == pytest.approx(1 / 3)
@@ -54,35 +57,123 @@ def test_default_minifas_lazy(monkeypatch, tmp_path, paths):
     assert paths == [tmp_path / "MiniFASNetV2.onnx"]
 
 
-async def test_cdc_api_and_worker(monkeypatch, tmp_path, paths):
-    monkeypatch.setenv("SPOOF_MODEL", " MobileNetV3_CDC ")
-    monkeypatch.setenv("WEIGHTS_DIR", str(tmp_path))
-    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(db_pool=None)))
-    assert (await routes_api.health_check(request))["spoof_model"] == "mobilenetv3_cdc"
-    bundle = ai.AIModelBundle()
-    expected = tmp_path / "ptit_mnv3l_cdc_128.onnx"
-    assert paths == [expected]
+def test_cdc_channels_and_reuse(tmp_path, paths):
+    (tmp_path / ai.DEFAULT_CDC_FILE).touch()
+    models = ai.SpoofModels(tmp_path)
+    model = models.get("mobilenetv3_cdc")
     crop = np.full((65, 79, 3), (7, 80, 233), np.uint8)
-    assert bundle.infer_spoof(crop) == pytest.approx(0.73105858)
-    blob = bundle.spoof_model.session.blob
+    assert model.infer(crop) == pytest.approx(0.73105858)
+    blob = model.session.blob
     assert blob.shape == (1, 3, 128, 128)
     assert blob.dtype == np.float32 and blob.flags.c_contiguous
     np.testing.assert_array_equal(blob[0, :, 0, 0], [7, 80, 233])
-
-    async def stop_before_db():
-        raise RuntimeError("stop before DB")
-
-    monkeypatch.setattr(workers, "create_db_pool", stop_before_db)
-    with pytest.raises(RuntimeError, match="stop before DB"):
-        await workers._run_spoof_loop()
-    assert paths == [expected, expected]
+    assert models.get("mobilenetv3_cdc") is model
+    assert paths == [tmp_path / ai.DEFAULT_CDC_FILE]
 
 
-@pytest.mark.parametrize("bad", ["", "mobilenet_typo"])
-def test_bad_choice(monkeypatch, bad):
-    monkeypatch.setenv("SPOOF_MODEL", bad)
-    with pytest.raises(ValueError, match="SPOOF_MODEL"):
-        get_config()
+@pytest.fixture
+async def admin(db_pool, tmp_path, paths, monkeypatch):
+    monkeypatch.setenv("WEIGHTS_DIR", str(tmp_path))
+    bundle = ai.AIModelBundle(tmp_path)
+    bundle.detector = SimpleNamespace(detect=lambda img: [{"bbox": (5, 5, 100, 100)}])
+    app = create_app(db_pool=db_pool, ai_models=bundle)
+    app.dependency_overrides[routes_api.require_admin] = lambda: "admin"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://local/api/v1/") as client:
+        yield app.state, client
+
+
+async def test_live_switch_persists_and_restores_thresholds(admin, db_pool, tmp_path):
+    state, client = admin
+    for name in (ai.DEFAULT_MINIFASNET_FILE, ai.DEFAULT_CDC_FILE):
+        (tmp_path / name).touch()
+    pipe = state.get_pipeline("cam1")
+    image = np.zeros((120, 120, 3), np.uint8)
+
+    def preview():
+        return pipe.process_frame(image, "LIVE_PREVIEW", "SPOOF_TEST")["boxes"][0]
+
+    assert (await client.put("settings", json={"spoof_fake_threshold": 0.28})).status_code == 200
+    assert preview()["spoof_score"] == pytest.approx(1/3)
+    changed = await client.put("settings", json={"spoof_model": "mobilenetv3_cdc", "spoof_real_threshold": .7})
+    assert changed.json()["spoof_fake_threshold"] == .45
+    assert (await client.get("health")).json()["spoof_model"] == "mobilenetv3_cdc"
+    assert (await get_all_settings(db_pool))["spoof_model"] == "mobilenetv3_cdc"
+    assert state.get_pipeline("cam1") is pipe
+    assert preview()["spoof_label"] == "REAL"
+    assert preview()["spoof_score"] == pytest.approx(.73105858)
+    stale = await client.put("settings", json={"spoof_model": "minifasnetv2",
+                                               "expected_spoof_model": "minifasnetv2"})
+    assert stale.status_code == 409
+    restored = (await client.put("settings", json={"spoof_model": "minifasnetv2"})).json()
+    assert restored["spoof_fake_threshold"] == .28
+    assert restored["spoof_real_threshold"] == .75
+    assert preview()["spoof_score"] == pytest.approx(1/3)
+    again = await client.put("settings", json={"spoof_model": "mobilenetv3_cdc"})
+    assert again.json()["spoof_real_threshold"] == .7
+
+
+async def test_replaced_file_is_checked_again(admin, tmp_path, monkeypatch):
+    _, client = admin
+    (tmp_path / ai.DEFAULT_MINIFASNET_FILE).touch()
+    path = tmp_path / ai.DEFAULT_CDC_FILE
+    path.touch()
+    for name in ("mobilenetv3_cdc", "minifasnetv2"):
+        assert (await client.put("settings", json={"spoof_model": name})).status_code == 200
+    path.write_bytes(b"wrong model")
+    monkeypatch.setattr(ai, "_create_ort_session", lambda *a, **kw: Session(mini=True))
+    assert (await client.put("settings", json={"spoof_model": "mobilenetv3_cdc"})).status_code == 422
+    assert (await client.get("health")).json()["spoof_model"] == "minifasnetv2"
+
+
+async def test_invalid_switch_keeps_all_settings(admin, db_pool, tmp_path, monkeypatch):
+    state, client = admin
+    before = (await client.get("settings")).json()
+    for bad in ("unknown", None, [], 1):
+        assert (await client.put("settings", json={"spoof_model": bad})).status_code == 400
+    for fake in (True, -1, .75, 1.1, "0.6"):
+        assert (await client.put("settings", json={"spoof_fake_threshold": fake})).status_code == 400
+    payload = {"spoof_model": "mobilenetv3_cdc", "debounce_minutes": 98}
+    assert (await client.put("settings", json=payload)).status_code == 422
+    (tmp_path / ai.DEFAULT_CDC_FILE).touch()
+    monkeypatch.setattr(ai, "_create_ort_session", lambda *a, **kw: Session(mini=True))
+    assert (await client.put("settings", json=payload)).status_code == 422
+    assert state.settings_cache == before == await get_all_settings(db_pool)
+
+
+@pytest.mark.parametrize("sqs", [False, True])
+async def test_worker_switch_between_batches_only(admin, tmp_path, db_pool, db_factory, monkeypatch, sqs):
+    from datetime import datetime, timezone
+
+    _, client = admin
+    (tmp_path / ai.DEFAULT_CDC_FILE).touch()
+    emp = await db_factory.create_employee()
+    cam = await db_factory.create_device()
+    ids = []
+    for hour in (8, 9):
+        now = datetime(2026, 12, 21, hour, tzinfo=timezone.utc)
+        ids.append(await db_factory.add_attendance(emp, now, now.date(), device_uuid=cam,
+                                                   s3_key="demo.jpg", spoof_status="PENDING"))
+    seen = []
+    (tmp_path / ai.DEFAULT_MINIFASNET_FILE).touch()
+    models = ai.SpoofModels(tmp_path)
+
+    async def process(pool, storage, model, *args, **kw):
+        seen.append((type(model), kw["real_th"]))
+        if len(seen) == 1:
+            change = await client.put("settings", json={"spoof_model": "mobilenetv3_cdc",
+                                                        "spoof_real_threshold": .8})
+            assert change.status_code == 200
+        return False
+
+    monkeypatch.setattr(workers, "_process_single_spoof_row", process)
+    for _ in range(2):
+        if sqs:
+            queue = SimpleNamespace(receive_spoof_jobs=lambda **kw: [
+                {"body": {"attendance_id": str(i)}, "receipt_handle": str(i)} for i in ids])
+            await workers.process_sqs_batch(db_pool, queue, None, models, None, None)
+        else:
+            await workers.process_spoof_batch(db_pool, None, models, None, None)
+    assert seen == [(ai.MiniFASNetV2SpoofModel, .75)] * 2 + [(ai.MobileNetV3CDCSpoofModel, .8)] * 2
 
 
 def test_missing_cdc_never_falls_back(tmp_path):

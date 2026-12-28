@@ -37,6 +37,7 @@ import numpy as np
 
 from datetime import date, datetime, timedelta  # thêm timedelta ở đầu file
 
+from app.ai_models import SpoofModels
 from app.cloud import get_notifier, get_queue, get_storage
 from app.config import VN_TZ, get_config
 from app.db import (
@@ -408,6 +409,8 @@ async def process_spoof_batch(
             int(max_batch),
         )
 
+    if rows and isinstance(spoof_model, SpoofModels):
+        spoof_model = await asyncio.to_thread(spoof_model.get, settings["spoof_model"])
     processed = 0
     for row in rows:
         await _process_single_spoof_row(
@@ -459,6 +462,8 @@ async def process_sqs_batch(
     tg_cfg = settings.get("telegram_alerts") or {}
     tg_spoof_enabled = bool(tg_cfg.get("enabled", True) and tg_cfg.get("spoof", True))
 
+    if isinstance(spoof_model, SpoofModels):
+        spoof_model = await asyncio.to_thread(spoof_model.get, settings["spoof_model"])
     processed = 0
     for msg in messages:
         receipt_handle = msg.get("receipt_handle", "")
@@ -680,11 +685,9 @@ async def _post_internal_event(event_type: str, payload: dict[str, Any]) -> None
 
 
 async def _run_spoof_loop() -> None:
-    from app.ai_models import create_spoof_model
-
     cfg = get_config()
     logging.basicConfig(level=cfg.log_level)
-    spoof_model = create_spoof_model(Path(cfg.weights_dir), cfg.spoof_model)
+    spoof_model = SpoofModels(Path(cfg.weights_dir))
     pool = await create_db_pool()
     storage = get_storage()
     queue = get_queue()
@@ -701,7 +704,7 @@ async def _run_spoof_loop() -> None:
     use_sqs = cfg.queue_backend == "sqs"
     logger.info(
         "worker_spoof đã khởi động (spoof_model=%s, queue_backend=%s, storage=%s)",
-        cfg.spoof_model,
+        (await get_all_settings(pool))["spoof_model"],
         cfg.queue_backend,
         cfg.storage_backend,
     )

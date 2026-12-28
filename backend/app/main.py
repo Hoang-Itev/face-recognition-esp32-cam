@@ -16,6 +16,7 @@ import numpy as np
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.ai_models import SpoofModels
 from app.ai_pipeline import AttendancePipeline
 from app.telegram_delivery import run_delivery
 from app.cloud import get_mqtt, get_notifier, get_queue, get_storage
@@ -109,16 +110,15 @@ def create_app(
             from app.ai_models import AIModelBundle, face_detector_name
 
             weights_path = Path(cfg.weights_dir)
-            required = face_detector_name() != "yunet" or cfg.spoof_model != "minifasnetv2"
+            required = face_detector_name() != "yunet"
             if required or weights_path.is_dir():
                 try:
-                    app.state.ai_models = AIModelBundle(
-                        weights_dir=weights_path, spoof_model_name=cfg.spoof_model
-                    )
+                    app.state.ai_models = AIModelBundle(weights_dir=weights_path)
+                    app.state.spoof_models = app.state.ai_models.spoof_models
                     logger.info("Đã nạp AIModelBundle từ %s, detector=%s, spoof_model=%s",
-                                weights_path, type(app.state.ai_models.detector).__name__, cfg.spoof_model)
+                                weights_path, type(app.state.ai_models.detector).__name__,
+                                app.state.settings_cache["spoof_model"])
                 except Exception as exc:
-                    # Khi chủ động chọn YOLO hoặc CDC, tránh báo API healthy dù chưa nạp được model.
                     if required:
                         raise
                     logger.warning("Chưa nạp được AIModelBundle (%s): %s", weights_path, exc)
@@ -219,6 +219,8 @@ def create_app(
     app.state.pipelines = {}
     app.state.snapshots = {}
     app.state.settings_cache = get_default_settings()
+    app.state.settings_lock = asyncio.Lock()
+    app.state.spoof_models = getattr(ai_models, "spoof_models", None) or SpoofModels(Path(cfg.weights_dir))
     app.state.event_loop = None
 
     enroll_mgr = EnrollManager(
@@ -258,8 +260,8 @@ def create_app(
             return fut.result(timeout=5.0)
 
         # Dùng cùng adapter hậu kiểm khi bật SPOOF_TEST
-        spoof_proxy = None
-        if hasattr(bundle, "infer_spoof"):
+        spoof_proxy = getattr(bundle, "spoof_models", None)
+        if spoof_proxy is None and hasattr(bundle, "infer_spoof"):
             class _LazySpoofProxy:
                 def infer(self, crop_27x_bgr: np.ndarray) -> float:
                     return bundle.infer_spoof(crop_27x_bgr)

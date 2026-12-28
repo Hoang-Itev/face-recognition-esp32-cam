@@ -21,7 +21,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-from app.config import get_spoof_model_name
+from app.config import SPOOF_MODELS
 
 # 5 điểm trích từ 106 landmarks: [mắt trái, mắt phải, đầu mũi, khóe miệng trái, khóe miệng phải]
 KPS5_INDICES: tuple[int, int, int, int, int] = (104, 105, 54, 84, 90)
@@ -668,12 +668,42 @@ def create_spoof_model(
         return MiniFASNetV2SpoofModel(weights_dir / minifasnet_file)
     if name == "mobilenetv3_cdc":
         return MobileNetV3CDCSpoofModel(weights_dir / DEFAULT_CDC_FILE)
-    raise ValueError(f"SPOOF_MODEL không được hỗ trợ: {name!r}")
+    raise ValueError(f"Mô hình chống giả mạo không được hỗ trợ: {name!r}")
 
 
 # ---------------------------------------------------------------------------
-# Bundle tiện dụng cho API
+# Mỗi tiến trình giữ tối đa hai phiên ONNX, dùng chung giữa các camera.
 # ---------------------------------------------------------------------------
+class SpoofModels:
+    def __init__(self, weights_dir: Path, mini_file: str = DEFAULT_MINIFASNET_FILE):
+        self.weights_dir = weights_dir
+        self.mini_file = mini_file
+        self._sessions: dict[str, tuple[tuple[int, int, int], ONNXSpoofModel]] = {}
+        self._lock = threading.Lock()
+
+    def path(self, name: str) -> Path:
+        if name not in SPOOF_MODELS:
+            raise ValueError("Mô hình chống giả mạo không hợp lệ.")
+        return self.weights_dir / (self.mini_file if name == "minifasnetv2" else DEFAULT_CDC_FILE)
+
+    def get(self, name: str) -> ONNXSpoofModel:
+        # Đọc lại nếu file đã được thay, kể cả khi từng kích hoạt model này.
+        path = self.path(name)
+        stat = path.stat()
+        version = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+        cached = self._sessions.get(name)
+        if cached and cached[0] == version:
+            return cached[1]
+        with self._lock:
+            cached = self._sessions.get(name)
+            if cached and cached[0] == version:
+                return cached[1]
+            model = create_spoof_model(self.weights_dir, name, self.mini_file)
+            model.infer(np.zeros((128, 128, 3), dtype=np.uint8))
+            self._sessions[name] = (version, model)
+            return model
+
+
 class AIModelBundle:
     def __init__(
         self,
@@ -683,31 +713,20 @@ class AIModelBundle:
         mobilefacenet_file: str = DEFAULT_MOBILEFACENET_FILE,
         minifasnet_file: str = DEFAULT_MINIFASNET_FILE,
         load_spoof_immediately: bool = False,
-        spoof_model_name: str | None = None,
     ):
         base_dir = Path(weights_dir or os.getenv("WEIGHTS_DIR", "/app/weights"))
         self.weights_dir = base_dir
-        self._minifasnet_file = minifasnet_file
-        self.spoof_model_name = get_spoof_model_name() if spoof_model_name is None else spoof_model_name
-        self._spoof_lock = threading.Lock()
+        self.spoof_models = SpoofModels(base_dir, minifasnet_file)
 
         self.detector = create_face_detector(base_dir, yunet_file)
         self.landmark_model = RTMPoseLandmarkModel(base_dir / rtmpose_file)
         self.recog_model = MobileFaceNetRecogModel(base_dir / mobilefacenet_file)
-        self.spoof_model: ONNXSpoofModel | None = None
-
-        if load_spoof_immediately or self.spoof_model_name != "minifasnetv2":
+        if load_spoof_immediately:
             self.ensure_spoof_model()
 
     def ensure_spoof_model(self) -> ONNXSpoofModel:
-        """Chỉ khởi tạo một lần, kể cả khi nhiều camera cùng bật SPOOF_TEST."""
-        if self.spoof_model is None:
-            with self._spoof_lock:
-                if self.spoof_model is None:
-                    self.spoof_model = create_spoof_model(
-                        self.weights_dir, self.spoof_model_name, self._minifasnet_file
-                    )
-        return self.spoof_model
+        """Tương thích với script cũ chỉ dùng MiniFASNetV2."""
+        return self.spoof_models.get("minifasnetv2")
 
     # 3 hàm rút gọn khớp ScriptableAIForAPI (dùng trực tiếp cho Enroll / Upload)
     def detect(self, frame_bgr: np.ndarray) -> list[dict[str, Any]]:

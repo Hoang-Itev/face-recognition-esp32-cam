@@ -34,7 +34,7 @@ export interface TokenResponse {
 export interface HealthResponse {
   status: string;
   db_ok: boolean;
-  spoof_model?: "minifasnetv2" | "mobilenetv3_cdc";
+  spoof_model?: SpoofModel;
   storage_backend: string;
   queue_backend: string;
   mqtt_backend: string;
@@ -253,7 +253,11 @@ export interface DailyEmailReportSettings {
   recipients: string[];
 }
 
+export type SpoofModel = "minifasnetv2" | "mobilenetv3_cdc";
+
 export interface SystemSettings {
+  spoof_model?: SpoofModel;
+  spoof_profiles?: Record<SpoofModel, { fake: number; real: number }>;
   match_threshold: number;
   min_face_px: number;
   max_faces_per_frame: number;
@@ -710,7 +714,7 @@ export const api = {
 
   // Tab 8: Settings
   getSettings: () => request<SystemSettings>("/api/v1/settings"),
-  putSettings: (updates: Partial<SystemSettings>) =>
+  putSettings: (updates: Partial<SystemSettings> & { expected_spoof_model?: SpoofModel }) =>
     request<SystemSettings>("/api/v1/settings", { method: "PUT", body: JSON.stringify(updates) }),
 };
 

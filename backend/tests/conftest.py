@@ -174,7 +174,9 @@ async def _reset_database_state(pool: asyncpg.Pool) -> None:
                 default_shift["id"],
             )
 
-        # Khôi phục 15 khóa system_settings về giá trị mặc định
+        # Hai khóa được thêm động khi chọn model trên trang Cài đặt.
+        await conn.execute("DELETE FROM system_settings WHERE key IN ('spoof_model', 'spoof_profiles');")
+        # Khôi phục các khóa system_settings về giá trị mặc định
         for key, val in DEFAULT_SETTINGS.items():
             await conn.execute(
                 """
