@@ -6,6 +6,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 export HOME="$tmp" PATH="$tmp/bin:$PATH"
 export GIT_CONFIG_NOSYSTEM=1
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
 mkdir -p "$tmp"/{bin,app/infra,app/frontend/dist/assets,images,containers}
 cd "$tmp/app"
 cp "$src"/*.sh infra/
@@ -69,7 +70,13 @@ case "$1 $2" in
     esac ;;
   "run --rm")
     for v in "$@"; do
-      if [[ $v == *:/out ]]; then cp -R frontend/dist/. "${v%:/out}/"; exit; fi
+      if [[ $v == *:/out ]]; then
+        cp -R frontend/dist/. "${v%:/out}/"
+        if [[ -e frontend/src/version ]]; then
+          cp frontend/src/version "${v%:/out}/index.html"
+        fi
+        exit 0
+      fi
     done
     exit 96 ;;
   "exec attendance_caddy") cat "frontend/dist/${4#/srv/frontend/}" ;;
@@ -114,3 +121,55 @@ assert_live new
 bash infra/rollback.sh
 assert_live old
 echo "PASS: preflight, partial build, deploy, failed health check, preserved slot, rollback recovery"
+
+# Make actual upstream commits. The EC2 command must fetch them by itself,
+# preserve local files, and only rebuild what changed since the last success.
+git clone -q . "$tmp/upstream"
+git remote set-url origin "$tmp/upstream"
+mkdir -p "$tmp/upstream/frontend/src" "$tmp/upstream/backend/app" backend/weights
+echo weight > backend/weights/demo.onnx
+advance() {
+  git -C "$tmp/upstream" add -A
+  git -C "$tmp/upstream" -c user.name=test -c user.email=test@example.com commit -qm "$1"
+}
+deploy_and_check() {
+  local web=$1 backend=$2
+  : > "$tmp/log"
+  (cd "$HOME" && bash "$HOME/app/infra/deploy.sh") > "$tmp/deploy.log"
+  grep -q "^DEPLOY OK " "$tmp/deploy.log"
+  [[ $(cat .git/attendance-release) == "$(git -C "$tmp/upstream" rev-parse HEAD)" ]]
+  [[ $(grep -c '^run --rm' "$tmp/log") == "$web" ]]
+  [[ $(grep -c '^compose .* build ' "$tmp/log") == "$backend" ]]
+  grep -qx weight backend/weights/demo.onnx
+  grep -qx TEST=1 .env
+}
+# A commit that changes the deploy script must re-exec once and rebuild both.
+echo '# new deployment script' >> "$tmp/upstream/infra/deploy.sh"
+advance bootstrap
+deploy_and_check 1 1
+assert_live new
+echo web-v2 > "$tmp/upstream/frontend/src/version"
+advance frontend
+deploy_and_check 1 0
+assert_live new
+grep -qx web-v2 frontend/dist/index.html
+bash infra/rollback.sh --check
+export VERSION=backend-v2
+echo v2 > "$tmp/upstream/backend/app/version"
+advance backend
+deploy_and_check 0 1
+assert_live backend-v2
+grep -qx web-v2 frontend/dist/index.html
+export VERSION=backend-v3
+echo web-v3 > "$tmp/upstream/frontend/src/version"
+echo v3 > "$tmp/upstream/backend/app/version"
+advance both
+deploy_and_check 1 1
+assert_live backend-v3
+grep -qx web-v3 frontend/dist/index.html
+deploy_and_check 0 0
+bash infra/rollback.sh --check
+bash infra/rollback.sh
+assert_live backend-v2
+grep -qx web-v2 frontend/dist/index.html
+echo "PASS: script update, frontend, backend, both, no-op, rollback and local weights"
