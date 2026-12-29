@@ -86,6 +86,7 @@ interface KioskBoxEx {
   remaining_sec?: number | null;
   timeout_sec?: number | null;
   attendance_status?: string | null;
+  log_id?: string;
 }
 
 interface PoseSmoothState {
@@ -156,7 +157,7 @@ function getBoxTheme(b: KioskBoxEx, submode?: PreviewSubMode): BoxTheme {
     if (out.includes("FAIL") || out.includes("SPOOF")) {
       return { box: "#FF3B30", lmk: "#FF8A80", softFill: "rgba(255, 59, 48, 0.08)" };
     }
-    if (out.includes("UNKNOWN") || !b.employee_name) {
+    if (out === "WAITING" || out === "UNLINKED" || out.includes("UNKNOWN") || !b.employee_name) {
       return { box: "#FFB300", lmk: "#FFE082", softFill: "rgba(255, 179, 0, 0.07)" };
     }
     return { box: "#00E676", lmk: "#5DF2A7", softFill: "rgba(0, 230, 118, 0.06)" };
@@ -512,6 +513,8 @@ function resultText(ov: KioskOverlay, b: KioskBoxEx, reflect: boolean) {
     }
     return b.employee_name || "Chưa nhận ra khuôn mặt";
   }
+  if(b.attendance_status==="WAITING")return "Kiểm tra Telegram";
+  if(b.attendance_status==="UNLINKED")return "Chưa xác minh được";
   if (b.outcome === "ACTIVE_LIVENESS_FAILED") return "Hết thời gian. Thử lại sau 3 giây";
   if (b.outcome === "UNKNOWN_FACE") return "Chưa nhận ra. Vui lòng thử lại";
   return b.message || (reflect ? mirrorInstruction(b.instruction || "") : b.instruction) || b.employee_name || "";
@@ -524,7 +527,7 @@ function drawLabels(ctx: CanvasRenderingContext2D, ov: KioskOverlay, w: number, 
   ctx.font = '700 16px "Plus Jakarta Sans", sans-serif';
   for (const box of ov.boxes) {
     const b = asBoxEx(box);
-    const prefix = ov.mode === "LIVE_PREVIEW" && b.track_id ? faceTag(b.track_id) + " · " : "";
+    const prefix = (ov.mode === "LIVE_PREVIEW" || ["WAITING","UNLINKED"].includes(b.attendance_status ?? "")) && b.track_id != null ? faceTag(b.track_id) + " · " : "";
     const text = prefix + resultText(ov, b, reflect);
     if (!text) continue;
     const [left, top, right, bottom] = b.bbox;
@@ -567,6 +570,60 @@ function useFreshStream(id: string, active: boolean, clear: () => void) {
 
 function faceTag(id?: number) {
   return "#" + String(id ?? 1).padStart(2, "0");
+}
+
+function ScanNotice({id, tag, onFinish}: {id:string; tag:string; onFinish:()=>void}) {
+  const [text,setText]=useState("Điểm gần nhau. Xác nhận trên Telegram.");
+  const [accepted,setAccepted]=useState(false);
+  const finish=useRef(onFinish);
+  finish.current=onFinish;
+  useEffect(()=>{
+    let done=false;
+    let timer:number;
+    const poll=async()=>{
+      let stop=false;
+      try {
+        const row=await api.verification(id);
+        if(done) return;
+        const expired=row.status==="EXPIRED" || (row.status==="WAITING" && row.seconds<=0);
+        stop=expired || row.is_valid || !["WAITING","CONFIRMED"].includes(row.status)
+             || row.spoof_status==="SPOOF_DETECTED" || (row.status==="CONFIRMED" && row.spoof_status==="NEED_REVIEW");
+        setAccepted(row.is_valid);
+        setText(row.is_valid?"Đã ghi nhận chấm công":expired?"Hết hạn xác nhận. Vui lòng chấm lại."
+          :row.status==="DISPUTED"?"Đã báo nhầm. Chưa tính công."
+          :row.spoof_status==="SPOOF_DETECTED"?"Giả mạo"
+          :row.status==="CONFIRMED"?(row.spoof_status==="NEED_REVIEW"?"Chờ quản trị viên duyệt":"Đã xác nhận. Đang hậu kiểm…")
+          :"Hai kết quả gần nhau. Xác nhận trên Telegram trong "+row.seconds+" giây.");
+      }catch{if(!done)setText("Không đọc được kết quả. Kiểm tra Telegram.");}
+      if(!done)timer=window.setTimeout(stop?()=>finish.current():poll,stop?6000:2000);
+    };
+    void poll();
+    return ()=>{done=true;window.clearTimeout(timer)};
+  },[id]);
+  return <p role="status" className={"rounded-md px-3 py-2 text-sm font-semibold "+(accepted?"bg-success-soft text-success":"bg-amber-100 text-amber-950")}>
+    {tag} · {text}</p>;
+}
+
+// Preserve feedback while people step away from the camera to check their phones.
+function VerificationNotices({overlay}:{overlay:KioskOverlay|null|undefined}) {
+  const [pending,setPending]=useState<{id:string;tag:string}[]>([]);
+  const seen=useRef(new Set<string>());
+  useEffect(()=>{
+    for(const box of overlay?.boxes || []){
+      const b=asBoxEx(box);
+      const id=b.log_id;
+      if(b.attendance_status!=="WAITING" || !id || seen.current.has(id)) continue;
+      if(seen.current.size>150)seen.current.clear();
+      seen.current.add(id);
+      setPending(old=>[...old.slice(-2),{id,tag:faceTag(b.track_id)}]);
+    }
+  },[overlay]);
+  return <div className="space-y-1">{pending.map(p=><ScanNotice key={p.id} {...p}
+    onFinish={()=>setPending(old=>old.filter(row=>row.id!==p.id))}/>)}
+    {overlay?.boxes.map(asBoxEx).filter(b=>b.attendance_status==="UNLINKED").map(b=>
+      <p role="status" key={b.track_id} className="rounded-md bg-amber-100 p-2 text-sm text-amber-950">
+        {faceTag(b.track_id)} · Điểm gần nhau. Chưa thể xác nhận qua Telegram. Vui lòng thử lại hoặc liên hệ quản trị viên.
+      </p>)}</div>;
 }
 
 function KioskPanel({device, mode, overlay, reflect, onReverse, employees, selected, select}: {
@@ -631,7 +688,8 @@ function KioskPanel({device, mode, overlay, reflect, onReverse, employees, selec
             </button>;
           })}
         </div>
-      </> : <div className="flex-1 px-4 py-5 text-sm">
+      </> : <div className="flex-1 overflow-y-auto px-4 py-5 text-sm">
+        {mode==="ATTENDANCE" && <VerificationNotices key={device.device_id} overlay={overlay}/>}
         <p className="text-lg font-semibold">{device.name}</p>
         <p className="text-graphite-2">{device.location}</p>
         <dl className="mt-5 space-y-3">
@@ -842,6 +900,7 @@ function KioskGridTile({
         </div>
       </div>
 
+      {currentMode==="ATTENDANCE" && <VerificationNotices overlay={overlay}/>}
       <div className="relative aspect-[4/3] w-full overflow-hidden bg-[#141311]">
         <canvas ref={canvasRef} width={640} height={480} className="h-full w-full object-contain" />
 

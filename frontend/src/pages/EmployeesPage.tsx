@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { TelegramLink } from "./TelegramLink";
 import { createPortal } from "react-dom";
 import {
   AlertTriangle,
@@ -18,6 +19,7 @@ import {
   ApiError,
   Device,
   DuplicateConflictDetail,
+  Trial,
   Embedding,
   Employee,
   EnrollGuideOverlay,
@@ -379,6 +381,8 @@ function CameraEnrollModal({
   const poseSmoothRef = useRef(new Map<string, PoseSmoothState>());
   const token = useRef("");
   const lastFrame = useRef(0);
+  const [trial,setTrial] = useState<Trial>();
+  const [checking,setChecking] = useState(false);
   const [samples, setSamples] = useState<string[]>([]);
   const [previewHint, setPreviewHint] = useState("");
   const [wasAttendance, setWasAttendance] = useState(false);
@@ -434,8 +438,9 @@ function CameraEnrollModal({
   useEffect(() => {
     if (!guide?.is_complete || phase !== "ENROLLING") return;
     let disposed = false;
-    api.enrollSamples(employee.id, deviceId, token.current).then(images => {
-      if (!disposed) setSamples(images);
+    Promise.all([api.enrollSamples(employee.id,deviceId,token.current),
+      api.checkEnrollment(employee.id,deviceId,token.current)]).then(([images,result]) => {
+      if (!disposed) { setSamples(images); setTrial(result); }
     }).catch(() => {
       if (!disposed) setEnrollError("Không tải được ảnh xem lại. Hãy chụp lại.");
     });
@@ -499,6 +504,9 @@ function CameraEnrollModal({
       const g = parsed.overlay.enroll_guide as EnrollGuideEx | undefined;
       if (g) {
         setGuide(g);
+        const next=g.trial;
+        if(next && next.state !== "idle") setTrial(old => old?.state === "testing" &&
+          !["testing","passed","failed"].includes(next.state) ? old : next);
         if (typeof g.yaw === "number" || typeof g.pitch === "number") {
           setLiveAngles({
             yaw: typeof g.yaw === "number" ? g.yaw : 0,
@@ -654,6 +662,7 @@ function CameraEnrollModal({
     try {
       setPhase("IDLE");
       setSamples([]);
+      setTrial(undefined);
       setGuide(null);
       setPreviewHint("Đang chờ hình ảnh…");
       setStream("waiting");
@@ -684,6 +693,12 @@ function CameraEnrollModal({
     }
   }, [deviceId, onlineDevices, starting, phase]);
 
+  const startTrial = async () => {
+    setChecking(true); setEnrollError(null);
+    try { setTrial(await api.checkEnrollment(employee.id,deviceId,token.current,true)); }
+    catch(e){ setEnrollError(e instanceof Error ? e.message : "Không bắt đầu được kiểm tra."); }
+    finally { setChecking(false); }
+  };
   const handleConfirm = async () => {
     setConfirming(true);
     try {
@@ -898,6 +913,26 @@ function CameraEnrollModal({
                   </div>}
                 </>
               )}
+              {trial && <div aria-live="polite" className="rounded-md border border-paper-400 bg-paper-100 p-3 text-sm">
+                <p className="font-semibold">{({
+                  idle:"Đang đối chiếu…",clear:"Có thể lưu bộ ảnh",blocked:"Trùng khuôn mặt. Vui lòng chụp lại.",
+                  warning:"Khuôn mặt gần giống nhân viên khác. Cần kiểm tra trước khi lưu.",
+                  testing:"Kiểm tra nhận diện · "+trial.results.length+"/3",passed:"Đạt 3 lượt kiểm tra",
+                  failed:"Chưa phân biệt được. Thử lại hoặc chụp bộ ảnh mới."
+                })[trial.state]}</p>
+                {trial.nearest && trial.state !== "clear" && <p className="mt-1">
+                  Mẫu gần nhất: {trial.nearest.name} ({trial.nearest.code}) · {trial.nearest.score.toFixed(3)}
+                </p>}
+                {trial.hint && <p>{trial.hint}</p>}
+                {trial.results.length>0 && <table className="mt-2 w-full text-left text-xs tabular-nums">
+                  <thead><tr><th>Lượt</th><th>Mẫu mới</th><th>Người khác</th><th>Kết quả</th></tr></thead>
+                  <tbody>{trial.results.map((r,i)=><tr key={i}><td>{i+1}</td><td>{r.own.toFixed(3)}</td>
+                    <td>{r.other?.toFixed(3)??"—"}</td><td>{r.ok?"Đạt":"Thử lại"}</td></tr>)}</tbody>
+                </table>}
+                {["clear","warning","failed"].includes(trial.state) &&
+                  <button type="button" className="btn-secondary mt-3 px-3 py-2" disabled={checking||confirming||starting||!remainingSec}
+                    onClick={startTrial}>{checking?"Đang bật…":"Kiểm tra nhận diện"}</button>}
+              </div>}
               {askPause && <p className="text-sm font-semibold">Camera đang chấm công. Tạm dừng để đăng ký?</p>}
               {enrollError && (
                 <div className="rounded-md border border-danger/50 bg-danger-soft/60 p-3 text-[12px] text-danger">
@@ -925,10 +960,10 @@ function CameraEnrollModal({
                   className="btn-primary px-4 py-2 text-[13px]">Bắt đầu chụp</button>
               ) : (
                 <>
-                  <button type="button" className="btn-secondary" disabled={confirming || starting}
+                  <button type="button" className="btn-secondary" disabled={confirming || starting || checking}
                     onClick={() => openPreview(wasAttendance)}>Chụp lại</button>
                   <button type="button" className="btn-primary px-4 py-2 text-[13px]" onClick={handleConfirm}
-                    disabled={confirming || starting || remainingSec === 0 || samples.length !== targetCount || !!conflict}>
+                    disabled={confirming || starting || remainingSec === 0 || samples.length !== targetCount || !!conflict || checking || !trial || !["clear","passed"].includes(trial.state)}>
                     {confirming ? "Đang lưu…" : "Xác nhận lưu"}
                   </button>
                 </>
@@ -962,6 +997,7 @@ export default function EmployeesPage({
 
   // Modal tạo/sửa nhân viên
   const [formOpen, setFormOpen] = useState(false);
+  const [telegram,setTelegram] = useState<Employee|null>(null);
   const [editing, setEditing] = useState<Employee | null>(null);
   const [fCode, setFCode] = useState("");
   const [fName, setFName] = useState("");
@@ -1288,6 +1324,8 @@ export default function EmployeesPage({
                         <div className="inline-flex items-center gap-1.5">
                           <button
                             type="button"
+                            onClick={() => setTelegram(emp)} className="btn-secondary px-2 py-1.5 text-[11px]">Telegram</button>
+                          <button type="button"
                             onClick={() => setCameraEnrollEmp(emp)}
                             title="Đăng ký mặt trực tiếp qua ESP32-CAM"
                             className="btn-primary px-2.5 py-1.5 text-[11px]"
@@ -1334,6 +1372,7 @@ export default function EmployeesPage({
         )}
       </div>
 
+      {telegram && <TelegramLink employee={telegram} close={()=>setTelegram(null)} />}
       {/* Modal Thêm / Sửa nhân viên (Portal ra document.body để không bị lệch) */}
       {formOpen &&
         createPortal(

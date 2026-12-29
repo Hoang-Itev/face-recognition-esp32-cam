@@ -285,21 +285,21 @@ export default function AttendancePage({
     }
   };
 
-  const handleExportCsv = async () => {
+  const handleExportExcel = async () => {
     setExporting(true);
     try {
-      const blob = await api.exportTimesheetsCsvBlob(fromDate, toDate, deptFilter || undefined, searchText.trim() || undefined);
+      const blob = await api.exportTimesheetsExcel(fromDate, toDate, deptFilter || undefined, searchText.trim() || undefined);
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `bang_cong_${fromDate}_${toDate}.csv`;
+      a.download = `bang_cong_${fromDate}_${toDate}.xlsx`;
       document.body.appendChild(a);
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
-      toast.push("success", "Đã xuất file CSV (UTF-8 BOM)", "Mở trực tiếp bằng Microsoft Excel không lỗi dấu.");
+      toast.push("success", "Đã xuất bảng công", "Chi tiết theo ngày và tổng hợp trọn tháng.");
     } catch (err) {
-      toast.push("error", "Xuất CSV thất bại", err instanceof ApiError ? err.message : undefined);
+      toast.push("error", "Xuất Excel thất bại", err instanceof ApiError ? err.message : undefined);
     } finally {
       setExporting(false);
     }
@@ -377,11 +377,11 @@ export default function AttendancePage({
             <button
               type="button"
               disabled={exporting || loading || !fromDate || !toDate || fromDate > toDate}
-              onClick={handleExportCsv}
+              title="Chi tiết theo ngày đã chọn và tổng hợp trọn từng tháng" onClick={handleExportExcel}
               className="btn-secondary px-3.5 py-2 text-[13px]"
             >
               <Download className="h-4 w-4" />
-              {exporting ? "Đang xuất..." : "Xuất CSV"}
+              {exporting ? "Đang xuất..." : "Xuất Excel"}
             </button>
           )}
         </div>
@@ -582,7 +582,11 @@ export default function AttendancePage({
                           {renderCheck(log)}
                         </td>
                         <td className="px-3 py-2.5">
-                          {log.is_valid ? (
+                          {log.identity_status === "WAITING" ? <StatusChip kind="warn-outline" label="Chờ Telegram" />
+                           : log.identity_status === "CONFIRMED" ? <StatusChip kind="warn-outline" label="Chờ hậu kiểm" />
+                           : log.identity_status === "DISPUTED" ? <StatusChip kind="danger" label="Báo nhầm" />
+                           : log.identity_status === "EXPIRED" ? <StatusChip kind="muted" label="Quá hạn" />
+                           : log.is_valid ? (
                             !log.manual_by && (log.spoof_status === "PENDING" || (log.spoof_status === "NEED_REVIEW" &&
                                 log.review_status !== "APPROVED_VALID"))
                               ? <StatusChip kind="warn-outline" label="Tạm tính" />
@@ -594,6 +598,7 @@ export default function AttendancePage({
                         <td className="px-3 py-2.5 text-right">
                           <button
                             type="button"
+                            disabled={["WAITING","CONFIRMED","DISPUTED","EXPIRED","FAILED"].includes(log.identity_status ?? "")}
                             onClick={async () => {
                               if (log.is_valid && hasBlockingCheckout(log)) {
                                 toast.push(

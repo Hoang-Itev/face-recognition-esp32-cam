@@ -142,6 +142,7 @@ export default function DashboardPage({
       });
       fetchData(true);
     } else if (
+      liveEvent.event_type === "ATTENDANCE_UPDATED" ||
       liveEvent.event_type === "SPOOF_UPDATED" ||
       liveEvent.event_type === "VIOLATION_CREATED"
     ) {
@@ -517,7 +518,11 @@ export default function DashboardPage({
                             label={log.event_type === "CHECK_IN" ? "Vào" : log.event_type === "CHECK_OUT" ? "Ra" : "Tự động"}
                           />
                           {spoofChip}
-                          {!log.is_valid && (
+                          {log.identity_status === "WAITING" ? <StatusChip kind="warn-outline" label="Chờ Telegram" />
+                          : log.identity_status === "CONFIRMED" ? <StatusChip kind="warn-outline" label="Đã xác nhận" />
+                          : log.identity_status === "EXPIRED" ? <StatusChip kind="muted" label="Quá hạn" />
+                          : log.identity_status === "DISPUTED" ? <StatusChip kind="danger" label="Báo nhầm" />
+                          : !log.is_valid && (
                             <span className="inline-flex items-center gap-1 text-[11px] font-medium text-danger">
                               <AlertTriangle className="h-3 w-3" /> Đã hủy công
                             </span>

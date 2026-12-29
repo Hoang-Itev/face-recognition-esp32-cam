@@ -1028,6 +1028,10 @@ export function SettingsPage(_props: PageSharedProps) {
 
   const handleSave = useCallback(async () => {
     if (!settings) return;
+    if (settings.duplicate_threshold > settings.match_threshold) {
+      toast.push("error","Ngưỡng chặn trùng không được cao hơn ngưỡng nhận diện");
+      return;
+    }
     if (settings.spoof_fake_threshold >= settings.spoof_real_threshold) {
       toast.push("error", "Ngưỡng giả mạo phải nhỏ hơn ngưỡng người thật");
       return;
@@ -1266,6 +1270,22 @@ export function SettingsPage(_props: PageSharedProps) {
               label="NGƯỠNG HIỆN TẠI"
             />
           </div>
+        </div>
+        <div className="mt-5 grid gap-6 border-t border-paper-400 pt-4 md:grid-cols-2">
+          <label className="text-sm">
+            Chặn đăng ký trùng · <b>{settings.duplicate_threshold.toFixed(2)}</b>
+            <input className="mt-2 w-full accent-accent" type="range" min={0.30} max={0.85} step={0.01}
+              value={settings.duplicate_threshold} onChange={e=>updateTop("duplicate_threshold",Number(e.target.value))}/>
+            <span className={settings.duplicate_threshold > settings.match_threshold?"text-danger":"text-graphite-2"}>
+              Không vượt ngưỡng nhận diện. Kiểm tra thêm từ {(settings.duplicate_threshold-0.10).toFixed(2)} đến dưới {settings.duplicate_threshold.toFixed(2)}.
+            </span>
+          </label>
+          <label className="text-sm">
+            Chênh lệch Top 1 và Top 2 · <b>{settings.identity_margin.toFixed(2)}</b>
+            <input className="mt-2 w-full accent-accent" type="range" min={0} max={0.5} step={0.01}
+              value={settings.identity_margin} onChange={e=>updateTop("identity_margin",Number(e.target.value))}/>
+            <span className="text-graphite-2">Dưới mức này, cần xác nhận qua Telegram. Đặt 0 để tắt. Nếu chưa liên kết, lượt cần xác nhận sẽ không được tính.</span>
+          </label>
         </div>
       </section>
 

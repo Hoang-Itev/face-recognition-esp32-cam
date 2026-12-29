@@ -17,7 +17,8 @@ SPOOF_MODELS = ("minifasnetv2", "mobilenetv3_cdc")
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "match_threshold": 0.55,
-    "duplicate_threshold": 0.60,
+    "duplicate_threshold": 0.55,
+    "identity_margin": 0.10,
     "min_face_px": 70,
     "max_faces_per_frame": 3,
     "debounce_minutes": 3,

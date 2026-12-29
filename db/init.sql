@@ -1,7 +1,6 @@
 -- ============================================================================
 -- db/init.sql — Hệ thống Chấm công Nhận diện Khuôn mặt IoT (PostgreSQL 16)
--- Nguồn chân lý Database duy nhất (7 bảng + Trigger + View + Seed mặc định)
--- Đồng bộ 100% với AI_SPEC.md và TEST_SPEC.md
+-- Bảng nghiệp vụ, liên kết Telegram, trigger, view và cấu hình mặc định
 -- ============================================================================
 
 CREATE EXTENSION IF NOT EXISTS "pgcrypto";
@@ -296,6 +295,36 @@ CREATE TRIGGER trg_system_settings_updated_at
     EXECUTE FUNCTION set_updated_at();
 
 -- ============================================================================
+-- 8–9. Liên kết Telegram và xác nhận lượt chấm công
+-- Đồng bộ với app.identity.bootstrap để nâng cấp các DB đã có.
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS employee_chat (
+    employee_id uuid PRIMARY KEY REFERENCES employees ON DELETE CASCADE,
+    binding uuid NOT NULL UNIQUE DEFAULT gen_random_uuid(),
+    chat_id bigint UNIQUE CHECK(chat_id > 0),
+    label text,
+    linked boolean NOT NULL DEFAULT false,
+    token_hash text UNIQUE,
+    expires timestamptz NOT NULL,
+    CHECK (NOT linked OR chat_id IS NOT NULL)
+);
+CREATE TABLE IF NOT EXISTS scan_receipts (
+    log_id uuid PRIMARY KEY REFERENCES attendance_logs ON DELETE CASCADE,
+    binding uuid NOT NULL,
+    nonce uuid NOT NULL UNIQUE DEFAULT gen_random_uuid(),
+    gap double precision,
+    status text NOT NULL CHECK(status IN
+        ('NOTICE','WAITING','CONFIRMED','PASSED','EXPIRED','DISPUTED','FAILED')),
+    expires timestamptz NOT NULL,
+    due timestamptz DEFAULT now(),
+    attempts int NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS receipts_due ON scan_receipts(due) WHERE due IS NOT NULL;
+CREATE INDEX IF NOT EXISTS receipts_live ON scan_receipts(binding,status)
+    WHERE status IN ('WAITING','CONFIRMED');
+
+-- ============================================================================
 -- SQL VIEW: BẢNG CÔNG NGÀY TÍNH ĐỘNG (v_daily_timesheets)
 -- - Chỉ tính trên attendance_logs WHERE is_valid = TRUE
 -- - Ngày làm việc: chặn effective_in >= start_time; chặn effective_out <= end_time nếu chưa đạt OT
@@ -489,10 +518,11 @@ VALUES (
 )
 ON CONFLICT (name) DO NOTHING;
 
--- 2. Đủ 16 khóa cài đặt hệ thống mặc định
+-- 2. Cài đặt hệ thống mặc định
 INSERT INTO system_settings (key, value, description) VALUES
     ('match_threshold', '0.55'::jsonb, 'Ngưỡng Cosine Similarity tối thiểu để nhận diện nhân viên'),
-    ('duplicate_threshold', '0.60'::jsonb, 'Ngưỡng Cosine chặn cứng trùng lặp chéo khi đăng ký khuôn mặt mới'),
+    ('identity_margin', '0.10'::jsonb, 'Chênh lệch tối thiểu giữa hai nhân viên'),
+    ('duplicate_threshold', '0.55'::jsonb, 'Ngưỡng Cosine chặn cứng trùng lặp chéo khi đăng ký khuôn mặt mới'),
     ('min_face_px', '70'::jsonb, 'Kích thước cạnh khuôn mặt tối thiểu (pixel) để xử lý'),
     ('max_faces_per_frame', '3'::jsonb, 'Số lượng khuôn mặt tối đa theo dõi đồng thời trên mỗi khung hình'),
     ('debounce_minutes', '3'::jsonb, 'Thời gian chống ghi đúp giữa các lượt chấm công hợp lệ (phút)'),

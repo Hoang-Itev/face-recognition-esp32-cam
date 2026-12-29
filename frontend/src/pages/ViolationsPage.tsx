@@ -301,7 +301,7 @@ export default function ViolationsPage({
             <ul className="divide-y divide-paper-400/70 overflow-y-auto">
               {items.map((v) => {
                 const active = v.id === selectedId;
-                const meta = VIO_TYPE_META[v.type];
+                const meta = v.details?.reason === "NOT_ME" ? {...VIO_TYPE_META[v.type],label:"Nhân viên báo nhầm"} : VIO_TYPE_META[v.type];
                 const sevColor =
                   v.severity === "HIGH"
                     ? "bg-danger"
@@ -380,7 +380,7 @@ export default function ViolationsPage({
                   <div className="flex items-center gap-2">
                     <StatusChip
                       kind={VIO_TYPE_META[selected.type].chipKind}
-                      label={VIO_TYPE_META[selected.type].label}
+                      label={selected.details?.reason === "NOT_ME" ? "Nhân viên báo nhầm" : VIO_TYPE_META[selected.type].label}
                     />
                     {renderStatusChip(selected.status)}
                     <span
@@ -403,7 +403,7 @@ export default function ViolationsPage({
                         : "Đối tượng chưa định danh"}
                   </h2>
                   <p className="mt-1 text-[13px] text-graphite-2">
-                    {VIO_TYPE_META[selected.type].desc}
+                    {selected.details?.reason === "NOT_ME" ? "Nhân viên đã báo không thực hiện lượt này. Hãy đối chiếu ảnh và thời gian trước khi duyệt." : VIO_TYPE_META[selected.type].desc}
                   </p>
                 </div>
 

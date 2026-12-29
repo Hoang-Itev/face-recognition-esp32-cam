@@ -108,6 +108,7 @@ export interface AttendanceLog {
   day_role?: "CHECK_IN" | "CHECK_OUT" | "INTERMEDIATE" | null;
   has_checkout?: boolean;
   review_status?: ViolationStatus | null;
+  identity_status?: string | null;
   id: string;
   employee_id: string;
   employee_code?: string;
@@ -216,6 +217,7 @@ export interface DashboardSummary {
     scanned_at: string;
     event_type: EventType;
     spoof_status: SpoofStatus;
+    identity_status?: string | null;
     is_valid: boolean;
   }>;
   weekly_chart: Array<{
@@ -255,7 +257,18 @@ export interface DailyEmailReportSettings {
 
 export type SpoofModel = "minifasnetv2" | "mobilenetv3_cdc";
 
+export interface TelegramStatus {
+  enabled: boolean; linked: boolean; label: string | null; binding: string | null;
+}
+export interface Trial {
+  state: "idle"|"clear"|"warning"|"blocked"|"testing"|"passed"|"failed";
+  nearest?: {name:string; code:string; score:number};
+  results: {own:number; other:number|null; ok:boolean}[];
+  hint: string;
+}
 export interface SystemSettings {
+  duplicate_threshold: number;
+  identity_margin: number;
   spoof_model?: SpoofModel;
   spoof_profiles?: Record<SpoofModel, { fake: number; real: number }>;
   match_threshold: number;
@@ -298,6 +311,7 @@ export interface KioskBox {
 }
 
 export interface EnrollGuideOverlay {
+  trial?: Trial;
   captured?: boolean;
   pose_type?: PoseType | null;
   captured_count: number;
@@ -555,6 +569,15 @@ function toQuery(params: Record<string, string | number | undefined | null>): st
 }
 
 export const api = {
+  telegramStatus: (id:string) => request<TelegramStatus>(`/api/v1/employees/${id}/telegram`),
+  startTelegram: (id:string) => request<{qr:string;binding:string}>(`/api/v1/employees/${id}/telegram/start`,{method:"POST"}),
+  manageTelegram: (id:string,op:"confirm"|"remove",binding:string) =>
+    request<TelegramStatus>(`/api/v1/employees/${id}/telegram/${op}?binding=${binding}`,{method:"POST"}),
+  checkEnrollment: (id:string,device_id:string,preview_token:string,test=false) =>
+    request<Trial>(`/api/v1/employees/${id}/enroll/check?test=${test}`,{
+      method:"POST",body:JSON.stringify({device_id,preview_token})}),
+  verification: (id:string) => request<{status:string;spoof_status:string;is_valid:boolean;seconds:number}>(
+    `/api/v1/attendance/verification/${id}`),
   // Public & Auth
   health: () => request<HealthResponse>("/api/v1/health", {}, { skipAuth: true }),
   login: (username: string, password: string) =>
@@ -688,8 +711,8 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify(body),
     }),
-  exportTimesheetsCsvBlob: (fromDate: string, toDate: string, department?: string, search?: string) =>
-    requestBlob(`/api/v1/attendance/export.csv${toQuery({ from_date: fromDate, to_date: toDate, department, search })}`),
+  exportTimesheetsExcel: (fromDate: string, toDate: string, department?: string, search?: string) =>
+    requestBlob(`/api/v1/attendance/export.xlsx${toQuery({ from_date: fromDate, to_date: toDate, department, search })}`),
 
   // Tab 4: Violations
   countOpen: () => request<number>("/api/v1/violations/count-open"),

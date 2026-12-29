@@ -9,6 +9,7 @@ WebSocket Realtime (3 kênh) & MQTT Control Plane Handler:
 from __future__ import annotations
 
 import asyncio
+from app import enroll_check
 from app.telegram_delivery import caption, queued
 import inspect
 import json
@@ -548,6 +549,10 @@ async def ws_camera(ws: WebSocket, device_id: str) -> None:
                     enroll_res = await asyncio.to_thread(
                         enroll_mgr.process_enroll_frame, device_id, frame_bgr
                     )
+                    session = enroll_mgr.get_session(device_id)
+                    if session and enroll_res.get("is_complete"):
+                        await enroll_check.observe(enroll_mgr,session,frame_bgr)
+                        enroll_res["trial"] = session.trial.public()
                     overlay["enroll_guide"] = enroll_res
                     overlay["boxes"] = enroll_res.get("boxes", [])
                     status_str = "ENROLL_CAPTURED" if enroll_res.get("captured") else "ENROLL"
@@ -582,7 +587,12 @@ async def ws_camera(ws: WebSocket, device_id: str) -> None:
                         boxes = result.get("boxes", [])
                         if mode == "LIVE_PREVIEW" and device_id in enroll_mgr.previews:
                             for box in boxes:
-                                box.pop("ranking", None)
+                                # Re-enrollment must ignore the employee's own templates.
+                                owner = enroll_mgr.previews[device_id].employee_id
+                                other = next((r for r in box.pop("ranking", []) if str(r["employee_id"]) != str(owner)), None)
+                                clash = other and other["score"] >= app.state.settings_cache["duplicate_threshold"]
+                                box["employee_id"] = other["employee_id"] if clash else None
+                                box["employee_name"] = other["name"] if clash else None
                         overlay["face_count"] = result.get("face_count", len(boxes))
 
                         if mode == "ATTENDANCE":
@@ -591,18 +601,22 @@ async def ws_camera(ws: WebSocket, device_id: str) -> None:
                                     employee_id=rec["employee_id"],
                                     device_id=device_id,
                                     match_score=float(rec["match_score"]),
+                                    gap=rec.get("gap"),
                                     crop_27x_bgr=rec.get("crop_27x_bgr"),
                                     active_challenges=rec.get("active_challenges") or [],
                                 )
                                 done_info_by_tid[rec.get("track_id")] = {
                                     "message": att_res.get("message", ""),
                                     "attendance_status": att_res.get("status", ""),
+                                    "gap": rec.get("gap"),
+                                    "log_id": str(att_res.get("attendance_id") or ""),
+
                                 }
                                 if att_res["status"] == "RECORDED":
                                     await mqtt_handler.send_feedback(
                                         device_id, "SUCCESS", employee_name=rec.get("employee_name")
                                     )
-                                else:
+                                elif att_res["status"] in ("DEBOUNCE","MIN_CHECKOUT_GAP"):
                                     await mqtt_handler.send_feedback(
                                         device_id, "DEBOUNCE", employee_name=rec.get("employee_name")
                                     )
@@ -656,8 +670,10 @@ async def ws_camera(ws: WebSocket, device_id: str) -> None:
                             for b in boxes:
                                 tid = b.get("track_id")
                                 if tid in done_info_by_tid:
-                                    b["message"] = done_info_by_tid[tid]["message"]
-                                    b["attendance_status"] = done_info_by_tid[tid]["attendance_status"]
+                                    b.update(done_info_by_tid[tid])
+                                    if b["attendance_status"] in ("WAITING","UNLINKED"):
+                                        b["instruction"] = b["message"]
+                                        b["outcome"] = b["attendance_status"]
                                 elif (
                                     b.get("state") == "LIVENESS_CHALLENGE"
                                     and b.get("remaining_sec") is not None
