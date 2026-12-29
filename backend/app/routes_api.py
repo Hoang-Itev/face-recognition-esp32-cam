@@ -17,6 +17,7 @@ import mimetypes
 import secrets
 import time
 import uuid
+from weakref import WeakValueDictionary
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable
@@ -43,6 +44,7 @@ from fastapi import (
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 
+from app import identity, enroll_check
 from app.ai_models import crop_face_with_scale
 from app.ai_pipeline import compute_arrow_direction
 from app.config import SPOOF_MODELS, VN_TZ, get_config, get_default_settings
@@ -251,6 +253,7 @@ class _EnrollSession:
     pending_pose: str | None = None
     pending_streak: int = 0
     saving: bool = False
+    trial: enroll_check.Trial = field(default_factory=enroll_check.Trial)
 
 
 @dataclass
@@ -402,7 +405,7 @@ class EnrollManager:
                 "target_count": ENROLL_TOTAL_IMAGES,
                 "counts": dict(sess.counts),
                 "is_complete": True,
-                "instruction": "Đã đủ 7 ảnh. Bấm Xác nhận lưu.",
+                "instruction": "Đã đủ 7 ảnh.",
                 "boxes": [],
             }
 
@@ -510,7 +513,7 @@ class EnrollManager:
         nxt = self._next_needed_pose(sess)
         is_complete = len(sess.captured) >= ENROLL_TOTAL_IMAGES
         if is_complete:
-            instruction = "Đã đủ 7 ảnh. Bấm Xác nhận lưu."
+            instruction = "Đã đủ 7 ảnh."
         elif sess.free_mode:
             instruction = f"Giữ mặt ổn định ({len(sess.captured)}/{ENROLL_TOTAL_IMAGES})"
         else:
@@ -575,6 +578,7 @@ class AttendanceService:
         self.storage = storage
         self.queue = queue
         self.ws_manager = ws_manager
+        self._scan_locks: WeakValueDictionary[uuid.UUID, asyncio.Lock] = WeakValueDictionary()
 
     async def record_recognition(
         self,
@@ -584,8 +588,16 @@ class AttendanceService:
         crop_27x_bgr: np.ndarray | None,
         scanned_at: datetime | None = None,
         active_challenges: list[str] | None = None,
+        gap: float | None = None,
     ) -> dict[str, Any]:
         emp_uuid = uuid.UUID(str(employee_id))
+        # Serialize simultaneous camera submissions for this employee only.
+        async with self._scan_locks.setdefault(emp_uuid, asyncio.Lock()):
+            return await self._record_locked(emp_uuid, device_id, match_score, crop_27x_bgr,
+                                             scanned_at, active_challenges, gap)
+
+    async def _record_locked(self, emp_uuid, device_id, match_score, crop_27x_bgr,
+                             scanned_at, active_challenges, gap):
         ts = scanned_at or datetime.now(VN_TZ)
         if ts.tzinfo is None:
             ts = ts.replace(tzinfo=VN_TZ)
@@ -672,6 +684,22 @@ class AttendanceService:
                 "attendance_id": None,
             }
 
+        ambiguous = gap is not None and gap < settings["identity_margin"]
+        binding = None
+        if identity.bot_token():
+            binding = await self.db_pool.fetchval("""
+                SELECT b.binding FROM employee_chat b JOIN employees e ON e.id=b.employee_id
+                WHERE b.employee_id=$1 AND linked AND e.is_active""",emp_uuid)
+        if ambiguous and not binding:
+            return {"status":"UNLINKED","message":"Chưa phân biệt được. Thử lại hoặc liên hệ quản trị viên.",
+                    "attendance_id":None}
+        if binding:
+            pending = await self.db_pool.fetchval("""
+                SELECT log_id FROM scan_receipts WHERE binding=$1
+                 AND status IN ('WAITING','CONFIRMED') AND expires>now() LIMIT 1""",binding)
+            if pending:
+                return {"status":"WAITING","message":"Có lượt đang chờ. Kiểm tra Telegram.",
+                        "attendance_id":pending}
         # 3. Upload ảnh 2.7x -> ghi DB -> đẩy Queue & WS Dashboard
         s3_key = None
         if crop_27x_bgr is not None and crop_27x_bgr.size > 0:
@@ -690,7 +718,8 @@ class AttendanceService:
             active_challenges=active_challenges or [],
             s3_key=s3_key,
             spoof_status="PENDING",
-            is_valid=True,
+            is_valid=not ambiguous,
+            binding=binding, gap=gap,
             is_manual=False,
         )
 
@@ -721,7 +750,7 @@ class AttendanceService:
                             "VIOLATION_CREATED", {"id": str(vio["id"]), "type": "NEED_REVIEW"})
 
         await self.ws_manager.broadcast_dashboard(
-            "ATTENDANCE_RECORDED",
+            "ATTENDANCE_UPDATED" if ambiguous else "ATTENDANCE_RECORDED",
             {
                 "attendance_id": str(log_row["id"]),
                 "employee_id": str(emp_uuid),
@@ -733,6 +762,9 @@ class AttendanceService:
                 "scanned_at": ts.astimezone(VN_TZ).isoformat(),
             },
         )
+        if ambiguous:
+            return {"status":"WAITING","message":"Điểm gần nhau. Xác nhận trên Telegram.",
+                    "attendance_id":log_row["id"]}
         return {
             "status": "RECORDED",
             "message": f"{emp['full_name']} · Đã ghi nhận lúc {ts.astimezone(VN_TZ):%H:%M:%S}",
@@ -837,7 +869,8 @@ async def dashboard_summary(
         recent_logs = await conn.fetch(
             """
             SELECT al.id, al.employee_id, e.full_name, e.employee_code,
-                   al.scanned_at, al.event_type, al.spoof_status, al.is_valid
+                   al.scanned_at, al.event_type, al.spoof_status, al.is_valid,
+                   (SELECT status FROM scan_receipts WHERE log_id=al.id) AS identity_status
             FROM attendance_logs al
             JOIN employees e ON e.id = al.employee_id
             ORDER BY al.scanned_at DESC
@@ -1057,26 +1090,25 @@ async def _commit_enroll_samples(
     storage: Any,
     employee_id: uuid.UUID,
     samples: list[_CapturedSample],
-    match_threshold: float,
+    settings: dict,
+    session: _EnrollSession | None = None,
 ) -> dict[str, Any]:
-    """Anti-Duplicate chặn cứng (409) + Thay thế toàn bộ embeddings trong 1 transaction."""
-    for s in samples:
-        dup = await search_duplicate_embedding(pool, s.embedding_128, exclude_employee_id=employee_id)
-        if dup is not None and float(dup["score"]) >= match_threshold:
-            dup_avatar = storage.get_url(dup["avatar_s3_key"]) if dup.get("avatar_s3_key") else None
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "message": f"Khuôn mặt trùng với nhân viên {dup['full_name']} ({dup['employee_code']})",
-                    "duplicate_employee_id": str(dup["employee_id"]),
-                    "duplicate_employee_code": dup["employee_code"],
-                    "duplicate_full_name": dup["full_name"],
-                    "duplicate_avatar_url": dup_avatar,
-                    "score": round(float(dup["score"]), 4),
-                    "threshold": match_threshold,
-                },
-            )
-
+    match_threshold = settings["duplicate_threshold"]
+    dup = await enroll_check.assess(pool,employee_id,samples,settings,session,commit=True)
+    if dup:
+        dup_avatar = storage.get_url(dup["avatar_s3_key"]) if dup.get("avatar_s3_key") else None
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": f"Khuôn mặt trùng với nhân viên {dup['full_name']} ({dup['employee_code']})",
+                "duplicate_employee_id": str(dup["employee_id"]),
+                "duplicate_employee_code": dup["employee_code"],
+                "duplicate_full_name": dup["full_name"],
+                "duplicate_avatar_url": dup_avatar,
+                "score": round(float(dup["score"]), 4),
+                "threshold": match_threshold,
+            },
+        )
     new_keys: list[str] = []
     old_keys: list[str] = []
     try:
@@ -1120,7 +1152,7 @@ async def _commit_enroll_samples(
                         employee_id,
                     )
                     new_ver = int(prev_ver or 0) + 1
-                    coeffs, exps = generate_user_params(m=cfg.polyprotect_m)
+                    coeffs, exps = (session and session.trial.params) or generate_user_params(m=cfg.polyprotect_m)
                     coeffs_enc = encrypt_int_list(coeffs, cfg.polyprotect_master_key)
                     exps_enc = encrypt_int_list(exps, cfg.polyprotect_master_key)
 
@@ -1334,6 +1366,8 @@ async def enroll_confirm(
     if sess is None or sess.employee_id != employee_id:
         raise HTTPException(status_code=404, detail="Phiên ENROLL không tồn tại hoặc đã hết hạn")
 
+    if enroll_mgr._clock() - sess.started_at >= enroll_mgr.timeout_sec:
+        raise HTTPException(409, "Phiên đăng ký đã hết hạn. Vui lòng chụp lại.")
     if len(sess.captured) < ENROLL_TOTAL_IMAGES:
         raise HTTPException(
             status_code=400,
@@ -1345,10 +1379,9 @@ async def enroll_confirm(
         raise HTTPException(409, "Đang lưu ảnh đăng ký")
     sess.saving = True
     try:
-        settings = await get_all_settings(pool)
-        match_th = float(settings.get("match_threshold", 0.55))
         async with enroll_mgr.save_lock:
-            result = await _commit_enroll_samples(pool, storage, employee_id, sess.captured, match_th)
+            settings = await get_all_settings(pool)
+            result = await _commit_enroll_samples(pool, storage, employee_id, sess.captured, settings, sess)
         await enroll_mgr.release(body.device_id)
     finally:
         sess.saving = False
@@ -1400,7 +1433,6 @@ async def enroll_upload(
 
     settings = await get_all_settings(pool)
     angles = settings.get("enroll_angles") or {}
-    match_th = float(settings.get("match_threshold", 0.55))
 
     samples: list[_CapturedSample] = []
     for f in files:
@@ -1434,7 +1466,7 @@ async def enroll_upload(
         )
 
     async with request.app.state.enroll_manager.save_lock:
-        result = await _commit_enroll_samples(pool, storage, employee_id, samples, match_th)
+        result = await _commit_enroll_samples(pool, storage, employee_id, samples, await get_all_settings(pool))
     return {"status": "SAVED", "employee_id": str(employee_id), **result}
 
 
@@ -1732,7 +1764,7 @@ async def list_attendance_logs(
               ORDER BY al.scanned_at DESC, al.id DESC
               LIMIT ${len(vals)-1} OFFSET ${len(vals)}
             )
-            SELECT p.*, CASE
+            SELECT p.*, (SELECT status FROM scan_receipts WHERE log_id=p.id) AS identity_status, CASE
               WHEN NOT p.is_valid THEN NULL
               WHEN p.scanned_at=t.check_in_at AND p.event_type IN ('AUTO','CHECK_IN') THEN 'CHECK_IN'
               WHEN p.scanned_at=t.check_out_at AND p.event_type IN ('AUTO','CHECK_OUT') THEN 'CHECK_OUT'
@@ -1831,6 +1863,10 @@ async def update_log_validity(
         target = await conn.fetchrow("SELECT * FROM attendance_logs WHERE id = $1 FOR UPDATE", log_id)
         if target is None:
             raise HTTPException(status_code=404, detail="Không tìm thấy bản ghi chấm công")
+        if body.is_valid:
+            await identity.guard_restore(conn, log_id)
+        elif not target["is_valid"]:
+            raise HTTPException(409, "Lượt này chưa được tính công.")
         if target["is_valid"] and not body.is_valid and target["event_type"] != "CHECK_OUT":
             blocked = await conn.fetchval(
                 """SELECT EXISTS (SELECT 1 FROM v_daily_timesheets
@@ -2001,6 +2037,8 @@ async def review_violation(
         new_status: str
 
         async with conn.transaction():
+            if action == "APPROVE_VALID" and vio["attendance_log_id"]:
+                await identity.guard_restore(conn,vio["attendance_log_id"],violation_id)
             if vtype in ("SPOOF_ATTEMPT", "NEED_REVIEW"):
                 if action == "APPROVE_VALID":
                     new_status = "APPROVED_VALID"
@@ -2233,6 +2271,14 @@ async def put_settings(
     state = request.app.state
     async with state.settings_lock:
         current = await get_all_settings(state.db_pool)
+        thresholds = {**current, **updates}
+        for key in ("match_threshold", "duplicate_threshold", "identity_margin"):
+            value = thresholds[key]
+            if type(value) not in (int, float) or not (0 <= value <= 1) or (key != "identity_margin" and value == 0):
+                raise HTTPException(422, "Ngưỡng nhận diện không hợp lệ.")
+        if thresholds["duplicate_threshold"] > thresholds["match_threshold"]:
+            raise HTTPException(422, "Ngưỡng chặn trùng không được cao hơn ngưỡng nhận diện.")
+        updates.setdefault("duplicate_threshold", current["duplicate_threshold"])
         previous = current["spoof_model"]
         if expected is not None and expected != previous:
             raise HTTPException(409, "Mô hình đã được đổi ở phiên khác. Tải lại trang để tiếp tục.")
@@ -2282,3 +2328,72 @@ async def get_media_file(
         raise HTTPException(status_code=404, detail="Không tìm thấy file media")
     media_type, _ = mimetypes.guess_type(clean_key)
     return Response(content=data, media_type=media_type or "application/octet-stream")
+
+@router.get("/employees/{employee_id}/telegram")
+async def telegram_status(employee_id: uuid.UUID, request: Request, _: str = Depends(require_admin)):
+    return await identity.link_info(request.app.state.db_pool, employee_id)
+
+
+@router.post("/employees/{employee_id}/telegram/{action}")
+async def telegram_setup(employee_id: uuid.UUID, action: str, request: Request,
+                         binding: uuid.UUID | None = None, _: str = Depends(require_admin)):
+    pool = request.app.state.db_pool
+    if action == "start":
+        return await identity.start_link(pool, employee_id)
+    result = await identity.manage(pool, employee_id, binding, action)
+    if action == "remove":
+        await request.app.state.ws_manager.broadcast_dashboard("ATTENDANCE_UPDATED", {})
+    return result
+
+
+@router.get("/attendance/verification/{log_id}")
+async def verification_state(log_id: uuid.UUID, request: Request, _: str = Depends(require_admin)):
+    return await request.app.state.db_pool.fetchrow("""
+        SELECT r.status, a.spoof_status, a.is_valid, r.gap,
+            GREATEST(0,ceil(extract(epoch FROM r.expires-now()))) AS seconds
+        FROM scan_receipts r JOIN attendance_logs a ON a.id=r.log_id WHERE r.log_id=$1""",log_id)
+
+
+@router.post("/employees/{employee_id}/enroll/check")
+async def check_capture(employee_id: uuid.UUID, body: _EnrollDeviceBody, request: Request,
+                        test: bool = False, _: str = Depends(require_admin)):
+    mgr = request.app.state.enroll_manager
+    mgr.verify_preview(body.device_id, employee_id, body.preview_token)
+    sess = mgr.get_session(body.device_id)
+    if not sess or sess.employee_id != employee_id or len(sess.captured) != ENROLL_TOTAL_IMAGES:
+        raise HTTPException(409, "Cần chụp đủ 7 ảnh trước khi kiểm tra.")
+    if sess.saving or mgr._clock() - sess.started_at >= mgr.timeout_sec:
+        raise HTTPException(409, "Phiên đã hết hạn hoặc đang lưu.")
+    sess.saving = True
+    try:
+        settings = await get_all_settings(mgr._db_pool)
+        await enroll_check.assess(mgr._db_pool, employee_id, sess.captured, settings, sess)
+        if test:
+            sess.trial.start(mgr._clock())
+        return sess.trial.public()
+    finally:
+        sess.saving = False
+
+
+@router.get("/attendance/export.xlsx")
+async def export_timesheets_xlsx(request: Request, from_date: date, to_date: date,
+                                 department: str | None = None, search: str | None = None,
+                                 _: str = Depends(require_admin)):
+    from app.timesheet_excel import build_book, month_start, month_end
+    if from_date > to_date or (to_date - from_date).days > 366 or to_date.year > 9998:
+        raise HTTPException(422, "Chọn khoảng thời gian hợp lệ tối đa một năm.")
+    rows = await list_timesheets(request, from_date=month_start(from_date),
+                                 to_date=month_end(to_date), department=department)
+    staff = await request.app.state.db_pool.fetch("""
+        SELECT e.id AS employee_id, employee_code,full_name,department,s.name AS shift_name
+        FROM employees e JOIN shifts s ON s.id=e.shift_id
+        WHERE e.is_active AND e.is_enrolled AND ($1::text IS NULL OR department=$1)
+    """, department or None)
+    q = (search or "").strip().casefold()
+    def include(row):
+        return q in " ".join(row[k] or "" for k in ("full_name","employee_code","department","shift_name")).casefold()
+    data = await asyncio.to_thread(build_book, from_date, to_date, list(filter(include, rows)),
+                                   list(filter(include, staff)), DAY_LABELS)
+    return Response(data, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition":f'attachment; filename="bang_cong_{from_date}_{to_date}.xlsx"',
+                             "Cache-Control":"no-store"})

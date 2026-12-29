@@ -26,7 +26,7 @@ import signal
 import sys
 import time
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -34,8 +34,6 @@ import asyncpg
 import cv2
 import httpx
 import numpy as np
-
-from datetime import date, datetime, timedelta  # thêm timedelta ở đầu file
 
 from app.ai_models import SpoofModels
 from app.cloud import get_notifier, get_queue, get_storage
@@ -303,17 +301,19 @@ async def _process_single_spoof_row(
 
         if new_retry >= MAX_SPOOF_RETRIES:
             async with pool.acquire() as conn:
-                await conn.execute(
+                still_valid = await conn.fetchval(
                     """
                     UPDATE attendance_logs
                     SET spoof_retry_count = $2,
                         spoof_status = 'NEED_REVIEW',
                         spoof_checked_at = NOW()
-                    WHERE id = $1;
+                    WHERE id = $1 AND spoof_status = 'PENDING' RETURNING is_valid;
                     """,
                     log_id,
                     new_retry,
                 )
+            if still_valid is None:
+                return True
             vio = await create_violation(
                 pool,
                 violation_type="NEED_REVIEW",
@@ -337,7 +337,7 @@ async def _process_single_spoof_row(
                     "attendance_id": str(log_id),
                     "employee_id": str(row["employee_id"]),
                     "spoof_status": "NEED_REVIEW",
-                    "is_valid": True,
+                    "is_valid": still_valid,
                     "retry_count": new_retry,
                     "violation_id": str(vio["id"]),
                     "violation_type": "NEED_REVIEW",

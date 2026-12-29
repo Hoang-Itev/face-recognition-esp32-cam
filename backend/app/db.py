@@ -312,6 +312,8 @@ async def get_all_settings(pool: asyncpg.Pool) -> dict[str, Any]:
     for row in rows:
         merged[row["key"]] = _parse_jsonb(row["value"])
 
+    # Earlier deployments seeded an unused duplicate threshold of 0.60.
+    merged["duplicate_threshold"] = min(merged["match_threshold"], merged["duplicate_threshold"])
     # DB cũ chỉ có hai ngưỡng chung. Giữ nguyên chúng cho model đang dùng.
     profiles = merged.setdefault("spoof_profiles", {})
     for name in SPOOF_MODELS:
@@ -444,11 +446,19 @@ async def create_attendance_log(
     is_manual: bool = False,
     manual_by: str | None = None,
     manual_note: str | None = None,
+    binding: uuid.UUID | None = None,
+    gap: float | None = None,
 ) -> dict[str, Any]:
     ts = scanned_at or datetime.now(VN_TZ)
     wd = ts.astimezone(VN_TZ).date()
     challenges_json = json.dumps(active_challenges or [])
-    async with pool.acquire() as conn:
+    async with pool.acquire() as conn, conn.transaction():
+        if binding:
+            linked = await conn.fetchval("""
+                SELECT binding FROM employee_chat WHERE employee_id=$1 AND binding=$2 AND linked
+                FOR UPDATE""", employee_id,binding)
+            if not linked:
+                raise ValueError("Liên kết Telegram đã thay đổi.")
         row = await conn.fetchrow(
             """
             INSERT INTO attendance_logs (
@@ -477,6 +487,12 @@ async def create_attendance_log(
             manual_by,
             manual_note,
         )
+        if binding:
+            await conn.execute("""
+                INSERT INTO scan_receipts(log_id,binding,gap,status,expires)
+                VALUES($1,$2,$3,$4,now()+$5::interval)""",
+                row["id"],binding,gap,"NOTICE" if is_valid else "WAITING",
+                timedelta(days=1) if is_valid else timedelta(seconds=90))
     data = dict(row)
     data["active_challenges"] = _parse_jsonb(data.get("active_challenges")) or []
     return data

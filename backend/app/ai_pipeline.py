@@ -366,6 +366,9 @@ class AttendancePipeline:
             track.employee_id = emp_id
             track.employee_name = emp_name
             track.match_score = score
+            runner = next((r for r in (match.get("ranking") or [])
+                           if str(r["employee_id"]) != str(emp_id)), None)
+            gap = round(score - float(runner["score"]), 5) if runner else None
             track.instruction = f"Chào {emp_name}" if emp_name else "Đã ghi nhận"
             track.arrow_dir = "STRAIGHT"
             recognitions.append(
@@ -374,6 +377,7 @@ class AttendancePipeline:
                     "employee_id": emp_id,
                     "employee_name": emp_name,
                     "match_score": score,
+                    "gap": gap,
                     "embedding_128": avg_vec,
                     "crop_27x_bgr": crop_27x,
                     "active_challenges": list(track.completed_challenges),

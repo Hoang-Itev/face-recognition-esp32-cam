@@ -140,15 +140,15 @@ def test_M05_crop_edge_boundaries():
 
 def test_M06_base_face_detector_swappable():
     """M-06: Thay detector giả kế thừa BaseFaceDetector không cần sửa ai_pipeline."""
-    from app.ai_models import BaseFaceDetector, DetectedFace
+    from app.ai_models import BaseFaceDetector
     from app.ai_pipeline import AttendancePipeline
 
     class DummyDetector(BaseFaceDetector):
         def detect(self, frame_bgr: np.ndarray):
-            return [DetectedFace(bbox=(100, 100, 220, 220), score=0.99)]
+            return [{"bbox": (100, 100, 220, 220), "score": 0.99}]
 
     dummy = DummyDetector()
     pipeline = AttendancePipeline(detector=dummy, landmark_model=None, recog_model=None)
     assert isinstance(pipeline.detector, BaseFaceDetector)
     res = pipeline.detector.detect(np.zeros((480, 640, 3), dtype=np.uint8))
-    assert len(res) == 1 and res[0].bbox == (100, 100, 220, 220)
+    assert res == [{"bbox": (100, 100, 220, 220), "score": 0.99}]
