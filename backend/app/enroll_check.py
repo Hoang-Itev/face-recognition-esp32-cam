@@ -150,7 +150,7 @@ async def assess(pool, employee, samples, settings, session=None, *, commit=Fals
                 trial.state = "failed"
     if trial.state not in ("passed", "failed"):
         trial.state = "warning" if warning else "clear"
-    if commit and trial.state != "passed" and (warning or trial.state == "failed"):
+    if commit and session is not None and trial.state != "passed" and (warning or trial.state == "failed"):
         raise HTTPException(
             409, "Cần kiểm tra nhận diện trực tiếp bằng camera trước khi lưu."
         )
