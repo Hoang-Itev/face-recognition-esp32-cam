@@ -84,12 +84,15 @@ bearer_scheme = HTTPBearer(auto_error=False)
 ENROLL_TIMEOUT_SEC = 90.0
 ENROLL_STABLE_FRAMES = 3
 ENROLL_TOTAL_IMAGES = 7
+# STANDARD_POSE_TARGETS: dict[str, int] = {
+#     "FRONTAL": 3,
+#     "LEFT": 1,
+#     "RIGHT": 1,
+#     "UP": 1,
+#     "DOWN": 1,
+# }
 STANDARD_POSE_TARGETS: dict[str, int] = {
-    "FRONTAL": 3,
-    "LEFT": 1,
-    "RIGHT": 1,
-    "UP": 1,
-    "DOWN": 1,
+    "FRONTAL": 7,
 }
 POSE_LABELS_VI: dict[str, str] = {
     "FRONTAL": "nhìn thẳng",

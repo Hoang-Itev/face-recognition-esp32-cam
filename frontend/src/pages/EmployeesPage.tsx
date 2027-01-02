@@ -50,11 +50,10 @@ const POSE_SLOTS: Array<{ key: PoseType; label: string; slotIdx: number }> = [
   { key: "FRONTAL", label: "Chính diện 1", slotIdx: 0 },
   { key: "FRONTAL", label: "Chính diện 2", slotIdx: 1 },
   { key: "FRONTAL", label: "Chính diện 3", slotIdx: 2 },
-  // Keep the original capture order. Labels follow the reflected view.
-  { key: "LEFT", label: "Quay phải", slotIdx: 3 },
-  { key: "RIGHT", label: "Quay trái", slotIdx: 4 },
-  { key: "UP", label: "Ngước Lên", slotIdx: 5 },
-  { key: "DOWN", label: "Cúi Xuống", slotIdx: 6 },
+  { key: "FRONTAL", label: "Chính diện 4", slotIdx: 3 },
+  { key: "FRONTAL", label: "Chính diện 5", slotIdx: 4 },
+  { key: "FRONTAL", label: "Chính diện 6", slotIdx: 5 },
+  { key: "FRONTAL", label: "Chính diện 7", slotIdx: 6 },
 ];
 
 // ---------------------------------------------------------------------------
@@ -804,7 +803,7 @@ function CameraEnrollModal({
             <div className="grid grid-cols-7 gap-2">
               {POSE_SLOTS.map((slot, i) => {
                 const filled = isSlotFilled(slot.key, i);
-                const isNext = !freeMode && guide?.next_pose === slot.key && !filled;
+                const isNext = !freeMode && guide?.next_pose === slot.key && i === (counts.FRONTAL || 0);
                 return (
                   <div
                     key={`${slot.key}-${i}`}
@@ -863,7 +862,7 @@ function CameraEnrollModal({
                       >
                         <p className="text-[13px] font-semibold">Chụp theo hướng dẫn</p>
                         <p className="mt-0.5 text-[11px] text-graphite-2">
-                          3 thẳng + phải + trái + ngước + cúi (khuyên dùng)
+                          7 ảnh chính diện nhìn thẳng (khuyên dùng)
                         </p>
                       </button>
                       <button
